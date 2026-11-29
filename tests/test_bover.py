@@ -28,6 +28,23 @@ spec.loader.exec_module(bover_mod)
 
 
 class TestBoverCaddyGeneration(unittest.TestCase):
+    def test_access_logs_can_exclude_credential_paths(self):
+        paths = ["/app/sync/*", "/api/company-configs/*"]
+        rule = bover_mod.generate_caddy_rule("demo", "demo.example", 8000, "demo-blue", access_log_skip_paths=paths)
+        self.assertIn("@skip_sensitive_paths path /app/sync/* /api/company-configs/*", rule)
+        self.assertIn("log_skip @skip_sensitive_paths", rule)
+        self.assertIn("request>headers>Referer delete", rule)
+        with self.assertRaises(ValueError):
+            bover_mod.generate_caddy_rule("demo", "demo.example", 8000, "demo-blue", access_log_skip_paths=["/bad\npath"])
+
+    def test_proxy_trust_uses_only_caddy_addresses_without_network_mask(self):
+        network = {"Containers": {
+            "app": {"Name": "demo-blue", "IPv4Address": "172.18.0.3/16"},
+            "proxy": {"Name": bover_mod.CADDY_CONTAINER, "IPv4Address": "172.18.0.2/16", "IPv6Address": "fd00::2/64"},
+        }}
+        with patch.object(bover_mod, "docker_api_get", return_value=network):
+            self.assertEqual(bover_mod.caddy_proxy_ips(), "172.18.0.2,fd00::2")
+
     def test_generate_caddy_rule_structure(self):
         rule = bover_mod.generate_caddy_rule(
             name="demoapp",

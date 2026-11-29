@@ -24,6 +24,7 @@ import pwd
 import grp
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import shlex
 import getpass
@@ -760,7 +761,7 @@ def reload_caddy():
         print(f"Error reloading Caddy: {e}")
 
 
-def generate_caddy_rule(name, domain, port, target_host, redirects=None):
+def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_log_skip_paths=None):
     """Generate production-hardened Caddyfile snippet routing domain to container target."""
     redir_blocks = ""
     if redirects:
@@ -779,6 +780,21 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None):
 
 """
 
+    skip_access_log = ""
+    log_format = "format json"
+    if access_log_skip_paths:
+        if not isinstance(access_log_skip_paths, list) or any(
+            not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9_./*-]+", path)
+            for path in access_log_skip_paths
+        ):
+            raise ValueError("access_log_skip_paths must contain literal paths or wildcard patterns")
+        paths = " ".join(access_log_skip_paths)
+        skip_access_log = f"\n    @skip_sensitive_paths path {paths}\n    log_skip @skip_sensitive_paths\n"
+        log_format = """format filter {
+            wrap json
+            request>headers>Referer delete
+        }"""
+
     return f"""# Managed by Lamo CLI for app '{name}'
 {redir_blocks}{domain} {{
     import tls-security
@@ -790,9 +806,9 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None):
             roll_size 20MiB
             roll_keep 5
         }}
-        format json
+        {log_format}
     }}
-
+{skip_access_log}
     reverse_proxy {target_host}:{port} {{
         header_up X-Real-IP {{remote_host}}
         header_down -Server
@@ -801,6 +817,19 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None):
     }}
 }}
 """
+
+
+def caddy_proxy_ips() -> str:
+    """Resolve the exact Caddy peer addresses on the app gateway network."""
+    network = docker_api_get(f"/networks/{DOCKER_NETWORK}") or {}
+    caddy = next(
+        (node for node in (network.get("Containers") or {}).values() if node.get("Name") == CADDY_CONTAINER),
+        {},
+    )
+    addresses = [str(ipaddress.ip_interface(caddy[key]).ip) for key in ("IPv4Address", "IPv6Address") if caddy.get(key)]
+    if not addresses:
+        raise RuntimeError("Caddy has no address on the gateway network")
+    return ",".join(addresses)
 
 
 def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
@@ -1349,6 +1378,7 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("build"):
             try:
+                proxy_ips = caddy_proxy_ips() if cfg.get("trust_caddy_proxy") is True else ""
                 # Computational resource limits: defaults to 0.5 CPU and 512m RAM if not specified
                 res_cfg = cfg.get("resources", {}) if isinstance(cfg.get("resources"), dict) else {}
                 raw_cpu = cfg.get("cpu") or cfg.get("cpus") or res_cfg.get("cpu") or 0.5
@@ -1388,6 +1418,7 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
                     env_file_section = ""
                     if env_files:
                         env_file_section = "    env_file:\n" + "\n".join(f'      - "{f}"' for f in env_files) + "\n"
+                    proxy_env = f'    environment:\n      FORWARDED_ALLOW_IPS: "{proxy_ips}"\n' if proxy_ips else ""
 
                     vol_section = ""
                     app_vols = resolve_app_volumes(cfg, app_dir)
@@ -1414,7 +1445,7 @@ services:
     ports: !reset []
     expose:
       - "{port}"
-{env_file_section}{vol_section}    networks:
+{env_file_section}{proxy_env}{vol_section}    networks:
       - gateway
 
 networks:
@@ -1457,6 +1488,8 @@ networks:
                         except Exception:
                             pass
                         env_args += f" --env-file {app_env}"
+                    if proxy_ips:
+                        env_args += f" --env FORWARDED_ALLOW_IPS={shlex.quote(proxy_ips)}"
 
                     app_vols = resolve_app_volumes(cfg, app_dir)
                     vol_arg = (" " + " ".join(f"-v {v}" for v in app_vols)) if app_vols else ""
@@ -1548,7 +1581,10 @@ networks:
             CONF_DIR.mkdir(parents=True, exist_ok=True)
             caddy_file = CONF_DIR / f"{name}.caddy"
             redirects = cfg.get("redirects") or cfg.get("redirect")
-            caddy_file.write_text(generate_caddy_rule(name, domain, port, target_container, redirects=redirects))
+            caddy_file.write_text(generate_caddy_rule(
+                name, domain, port, target_container, redirects=redirects,
+                access_log_skip_paths=cfg.get("access_log_skip_paths"),
+            ))
             reload_caddy()
 
             # Save state immediately after traffic switch (before connection drain sleep)
@@ -4356,7 +4392,10 @@ def sync_all():
             if name and domain and port:
                 caddy_file = CONF_DIR / f"{name}.caddy"
                 redirects = data.get("redirects") or data.get("redirect")
-                caddy_file.write_text(generate_caddy_rule(name, domain, port, target, redirects=redirects))
+                caddy_file.write_text(generate_caddy_rule(
+                    name, domain, port, target, redirects=redirects,
+                    access_log_skip_paths=data.get("access_log_skip_paths"),
+                ))
                 run_cmd(f"docker network connect {DOCKER_NETWORK} {target} 2>/dev/null || true")
                 print(f"Synchronized: {name} ({domain} -> {target}:{port})")
                 found += 1

@@ -826,7 +826,12 @@ def caddy_proxy_ips() -> str:
         (node for node in (network.get("Containers") or {}).values() if node.get("Name") == CADDY_CONTAINER),
         {},
     )
-    addresses = [str(ipaddress.ip_interface(caddy[key]).ip) for key in ("IPv4Address", "IPv6Address") if caddy.get(key)]
+    addresses = []
+    for key in ("IPv4Address", "IPv6Address"):
+        try:
+            addresses.append(str(ipaddress.ip_interface(caddy.get(key, "")).ip))
+        except ValueError:
+            continue
     if not addresses:
         raise RuntimeError("Caddy has no address on the gateway network")
     return ",".join(addresses)

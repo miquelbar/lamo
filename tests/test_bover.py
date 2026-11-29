@@ -44,6 +44,8 @@ class TestBoverCaddyGeneration(unittest.TestCase):
         }}
         with patch.object(bover_mod, "docker_api_get", return_value=network):
             self.assertEqual(bover_mod.caddy_proxy_ips(), "172.18.0.2,fd00::2")
+            network["Containers"]["proxy"]["IPv6Address"] = "invalid Prefix"
+            self.assertEqual(bover_mod.caddy_proxy_ips(), "172.18.0.2")
 
     def test_generate_caddy_rule_structure(self):
         rule = bover_mod.generate_caddy_rule(

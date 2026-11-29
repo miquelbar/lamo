@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -916,6 +917,41 @@ class TestBoverCronScheduler(unittest.TestCase):
 
 
 class TestGitSyncDeployment(unittest.TestCase):
+    def test_dependency_window_uses_local_time_in_winter_and_summer(self):
+        window = {"timezone": "Europe/Madrid", "start": "03:00", "end": "04:00"}
+        for timestamp, expected in (
+            ("2026-11-29T01:59:59+00:00", False), ("2026-11-29T02:00:00+00:00", True),
+            ("2026-11-29T03:00:00+00:00", False), ("2026-07-01T01:30:00+00:00", True),
+        ):
+            with self.subTest(timestamp=timestamp):
+                self.assertEqual(bover_mod.dependency_window_open(window, datetime.fromisoformat(timestamp)), expected)
+
+    def test_pending_dependency_trailer_blocks_a_following_manual_push(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            checkout = root / "checkout"
+            upstream.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "production"], cwd=upstream, check=True)
+            subprocess.run(["git", "config", "user.name", "Example"], cwd=upstream, check=True)
+            subprocess.run(["git", "config", "user.email", "example@example.com"], cwd=upstream, check=True)
+
+            def commit(*args):
+                subprocess.run(["git", "commit", "-q", "--allow-empty", *args], cwd=upstream, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=upstream, text=True).strip()
+
+            deployed = commit("-m", "Already deployed")
+            subprocess.run(["git", "clone", "-q", str(upstream), str(checkout)], check=True)
+            manual = commit("-m", "Manual code change")
+            dependency = commit("-m", "Update dependency", "-m", "Bover-Deploy: dependencies")
+            mixed = commit("-m", "Another manual change")
+            with patch.object(bover_mod, "dependency_window_open", return_value=False):
+                self.assertTrue(bover_mod.dependency_deploy_allowed(checkout, {}, deployed[:7], manual))
+                self.assertFalse(bover_mod.dependency_deploy_allowed(checkout, {}, deployed[:7], mixed))
+                self.assertTrue(bover_mod.dependency_deploy_allowed(checkout, {}, dependency[:7], mixed))
+            selected, _ = bover_mod.git_sync(checkout, branch="production", revision=manual)
+            self.assertEqual(selected, manual[:7])
+
     def test_ci_failure_alerts_retry_and_deduplicate_with_pr_and_run_links(self):
         failure = "refs/tags/bover-ci-failure/validation/125/1/42"
         refs = {failure: "1234567", "refs/tags/bover-ci-failure/invalid/126/1/0": "1234567"}

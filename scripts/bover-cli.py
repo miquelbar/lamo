@@ -38,6 +38,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union
+from zoneinfo import ZoneInfo
 
 APPS_DIR = Path("/opt/apps")
 GATEWAY_DIR = APPS_DIR / "gateway"
@@ -1031,7 +1032,7 @@ def _repair_git_permissions(app_dir):
     return subprocess.run(command).returncode == 0
 
 
-def git_sync(app_dir, repo=None, branch="master"):
+def git_sync(app_dir, repo=None, branch="master", revision=None):
     """Fetch and pull latest changes from Git repository."""
     app_name = app_dir.name
     alias_host = f"github.com-{app_name}"
@@ -1041,19 +1042,23 @@ def git_sync(app_dir, repo=None, branch="master"):
     git_dir = app_dir / ".git"
     _cleanup_stale_git_locks(git_dir)
     branch_arg = shlex.quote(branch)
+    checkout_revision = f"LC_ALL=C git checkout --detach {shlex.quote(revision)}" if revision else None
 
     if not git_dir.exists() and repo:
         print(f"==> Initializing and fetching repository '{repo}' ({branch})...")
         run_cmd("git init --shared=group", cwd=app_dir)
         run_cmd(f"git remote add origin {shlex.quote(repo)}", cwd=app_dir)
         run_cmd(f"git fetch origin {branch_arg}", cwd=app_dir)
-        run_cmd(f"git checkout -B {branch_arg} {shlex.quote(f'origin/{branch}')}", cwd=app_dir)
+        run_cmd(checkout_revision or f"git checkout -B {branch_arg} {shlex.quote(f'origin/{branch}')}", cwd=app_dir)
     elif git_dir.exists():
         print(f"==> Pulling latest changes from branch '{branch}'...")
 
         def update_checkout():
             run_cmd("LC_ALL=C git config --local core.sharedRepository group", capture=True, cwd=app_dir)
             run_cmd("LC_ALL=C git fetch origin", capture=True, cwd=app_dir)
+            if checkout_revision:
+                run_cmd(checkout_revision, capture=True, cwd=app_dir)
+                return
             run_cmd(f"LC_ALL=C git checkout {branch_arg}", capture=True, cwd=app_dir)
             try:
                 run_cmd(f"LC_ALL=C git pull origin {branch_arg}", capture=True, cwd=app_dir)
@@ -1129,6 +1134,48 @@ def run_healthcheck(container_name, port, path, timeout=30):
 PHASE_ORDER = ["git_sync", "build", "healthcheck", "switch_traffic", "drain_cleanup"]
 
 
+def dependency_window_open(window, now=None):
+    zone = ZoneInfo(window["timezone"])
+    start = datetime.strptime(window["start"], "%H:%M").time()
+    end = datetime.strptime(window["end"], "%H:%M").time()
+    if start == end:
+        raise ValueError("Deployment window start and end must differ")
+    local_time = (now or datetime.now(timezone.utc)).astimezone(zone).time()
+    if start < end:
+        return start <= local_time < end
+    return local_time >= start or local_time < end
+
+
+def dependency_deploy_allowed(app_dir, window, deployed, candidate):
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate or ""):
+        raise ValueError("The automatic deployment candidate must be a full commit SHA")
+    if dependency_window_open(window):
+        return True
+    if not re.fullmatch(r"[0-9a-f]{7,40}", deployed or ""):
+        return False
+
+    commit = shlex.quote(f"{candidate}^{{commit}}")
+    check = subprocess.run(["git", "cat-file", "-e", f"{candidate}^{{commit}}"], cwd=app_dir, capture_output=True)
+    if check.returncode:
+        _cleanup_stale_git_locks(app_dir / ".git")
+        fetch = f"LC_ALL=C git fetch --no-tags origin {shlex.quote(candidate)}"
+        try:
+            run_cmd(fetch, capture=True, cwd=app_dir)
+        except subprocess.CalledProcessError as exc:
+            if not _git_permission_error(exc) or not _repair_git_permissions(app_dir):
+                raise
+            run_cmd(fetch, capture=True, cwd=app_dir)
+
+    compare = shlex.quote(f"{deployed}..{candidate}")
+    run_cmd(f"git merge-base --is-ancestor {deployed} {commit}", cwd=app_dir)
+    markers = run_cmd(
+        f"git log --format='%(trailers:key=Bover-Deploy,valueonly)' {compare} --",
+        capture=True,
+        cwd=app_dir,
+    )
+    return "dependencies" not in {line.strip().lower() for line in markers.splitlines()}
+
+
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):
     """
     Execute a full Zero-Downtime Blue/Green deployment with crash-recoverable checkpoints:
@@ -1182,6 +1229,12 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
     try:
         state = load_app_state(name)
         existing_journal = load_deploy_journal(name)
+        revision = None
+        window = cfg.get("dependency_deploy_window")
+        if window is not None and triggered_by == "autodeploy" and not existing_journal:
+            if not dependency_deploy_allowed(app_dir, window, state.get("commit"), requested_commit):
+                return None
+            revision = requested_commit
 
         if existing_journal and (resume or triggered_by != "rollback"):
             init_db()
@@ -1198,6 +1251,7 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
             commit = journal.get("commit") or "n/a"
             commit_msg = journal.get("commit_msg") or ""
             deploy_id = journal.get("deploy_id")
+            revision = journal.get("requested_revision")
             print("=" * 80)
             print(f" BOVER DEPLOYMENT RECOVERY: {name} (https://{domain})")
             print(f" Resuming from checkpoint phase: [{phase.upper()}]")
@@ -1225,6 +1279,8 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
                 "deploy_id": None,
                 "started_at": int(time.time()),
             }
+            if revision:
+                journal["requested_revision"] = revision
             save_deploy_journal(name, journal)
             print("=" * 80)
             print(f" BOVER DEPLOYMENT: {name} (https://{domain})")
@@ -1244,7 +1300,9 @@ def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_
                 journal["deploy_id"] = deploy_id
                 save_deploy_journal(name, journal)
             try:
-                if not no_pull:
+                if revision and not no_pull:
+                    commit, commit_msg = git_sync(app_dir, repo, branch, revision=revision)
+                elif not no_pull:
                     commit, commit_msg = git_sync(app_dir, repo, branch)
                 else:
                     if (app_dir / ".git").exists():
@@ -2000,7 +2058,8 @@ def check_autodeploy():
                 notify_ci_failures(name, repo, remote_refs)
             except (OSError, sqlite3.Error) as exc:
                 print(f"[CI Alert] Could not process notifications for '{name}': {exc}", file=sys.stderr)
-        remote_sha = remote_refs.get(remote_ref, "")[:7]
+        candidate = remote_refs.get(remote_ref, "")
+        remote_sha = candidate[:7]
         if not remote_sha:
             continue
 
@@ -2011,10 +2070,14 @@ def check_autodeploy():
             deployed_commit = run_cmd("git rev-parse --short HEAD", capture=True, cwd=app_dir)
 
         if remote_sha and remote_sha != deployed_commit:
-            print(f"[AutoDeploy] New commit detected on '{name}' ({branch}): {deployed_commit or 'initial'} -> {remote_sha}")
-            print(f"[AutoDeploy] Triggering automated zero-downtime deployment for '{name}'...")
+            windowed = data.get("dependency_deploy_window") is not None
+            if not windowed:
+                print(f"[AutoDeploy] New commit detected on '{name}' ({branch}): {deployed_commit or 'initial'} -> {remote_sha}")
+                print(f"[AutoDeploy] Triggering automated zero-downtime deployment for '{name}'...")
             try:
-                ok = deploy_app(name, no_pull=False, triggered_by="autodeploy", requested_commit=remote_sha)
+                ok = deploy_app(name, no_pull=False, triggered_by="autodeploy", requested_commit=candidate if windowed else remote_sha)
+                if ok is None:
+                    continue
                 if ok:
                     print(f"[AutoDeploy] Successfully auto-deployed '{name}' ({remote_sha}).")
                 else:
@@ -2376,6 +2439,7 @@ def notify_ci_failures(app, repo, remote_refs):
         if send_telegram(text):
             with get_db() as db:
                 db.execute("INSERT OR IGNORE INTO ci_failure_alerts (app, ref) VALUES (?, ?)", (app, ref))
+            print(f"[Telegram] GitHub Actions failure alert delivered for '{app}' (run {run}, attempt {attempt}).")
 
 
 def notify_deploy_success(app, slot, commit, commit_msg, domain, duration, triggered_by):

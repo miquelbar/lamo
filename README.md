@@ -450,8 +450,9 @@ An application can limit its automatic dependency deployments with
 `"dependency_deploy_window": {"timezone": "Europe/Madrid", "start": "03:00", "end": "04:00"}`.
 The auto-merge workflow adds `Bover-Deploy: dependencies` as a Git commit trailer to each
 automated dependency merge. Outside the window, Bover defers a candidate if it includes a
-marked commit that is still pending, even when a later commit was pushed manually. The time
-window controls when an automatic deployment starts. A manual `lamo app deploy` can override it.
+marked commit or a commit authored by Dependabot that is still pending, even when a later commit
+was pushed manually. The time window controls when an automatic deployment starts. A manual
+`lamo app deploy` can override it.
 
 ---
 

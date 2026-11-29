@@ -66,6 +66,7 @@ CI_FAILURE_TAG_PREFIX = "refs/tags/bover-ci-failure/"
 CI_FAILURE_TAG = re.compile(
     re.escape(CI_FAILURE_TAG_PREFIX) + r"(validation|merge|production)/([1-9][0-9]*)/([1-9][0-9]*)/(0|[1-9][0-9]*)"
 )
+DEPENDABOT_EMAIL = "49699333+dependabot[bot]@users.noreply.github.com"
 
 
 def validate_app_name(name: str) -> str:
@@ -1169,11 +1170,12 @@ def dependency_deploy_allowed(app_dir, window, deployed, candidate):
     compare = shlex.quote(f"{deployed}..{candidate}")
     run_cmd(f"git merge-base --is-ancestor {deployed} {commit}", cwd=app_dir)
     markers = run_cmd(
-        f"git log --format='%(trailers:key=Bover-Deploy,valueonly)' {compare} --",
+        f"git log --format='%ae%n%(trailers:key=Bover-Deploy,valueonly)' {compare} --",
         capture=True,
         cwd=app_dir,
     )
-    return "dependencies" not in {line.strip().lower() for line in markers.splitlines()}
+    provenance = {line.strip().lower() for line in markers.splitlines()}
+    return provenance.isdisjoint({"dependencies", DEPENDABOT_EMAIL})
 
 
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):

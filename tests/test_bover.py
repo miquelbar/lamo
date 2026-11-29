@@ -945,10 +945,12 @@ class TestGitSyncDeployment(unittest.TestCase):
             manual = commit("-m", "Manual code change")
             dependency = commit("-m", "Update dependency", "-m", "Bover-Deploy: dependencies")
             mixed = commit("-m", "Another manual change")
+            legacy = commit("--author", f"dependabot[bot] <{bover_mod.DEPENDABOT_EMAIL}>", "-m", "Update another dependency")
             with patch.object(bover_mod, "dependency_window_open", return_value=False):
                 self.assertTrue(bover_mod.dependency_deploy_allowed(checkout, {}, deployed[:7], manual))
                 self.assertFalse(bover_mod.dependency_deploy_allowed(checkout, {}, deployed[:7], mixed))
                 self.assertTrue(bover_mod.dependency_deploy_allowed(checkout, {}, dependency[:7], mixed))
+                self.assertFalse(bover_mod.dependency_deploy_allowed(checkout, {}, mixed[:7], legacy))
             selected, _ = bover_mod.git_sync(checkout, branch="production", revision=manual)
             self.assertEqual(selected, manual[:7])
 

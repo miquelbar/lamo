@@ -439,6 +439,12 @@ Configure alerts for successful deployments, failures, or preventive rollbacks:
 ./lamo telegram --token "<BOT_TOKEN>" --chat-id "<CHAT_ID>" --test
 ```
 
+For apps whose Uvicorn server honors `FORWARDED_ALLOW_IPS`, set `"trust_caddy_proxy": true`
+to supply only Caddy's addresses on the gateway network when Bover creates a container.
+Set `"access_log_skip_paths"` to a list of literal paths or wildcard path patterns for endpoints
+whose URLs contain credentials. Caddy excludes those requests and omits Referer headers from
+that application's access logs after a deployment or gateway sync. This applies to future logs.
+
 For GitHub repositories that deploy only after CI, set `"ci_failure_alerts": true` in the app's
 `app.json` and keep automatic deployments enabled. A GitHub Actions `workflow_run` listener can
 publish a lightweight tag named `bover-ci-failure/<phase>/<run-id>/<attempt>/<pr-number>` when

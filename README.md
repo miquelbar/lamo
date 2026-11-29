@@ -439,6 +439,13 @@ Configure alerts for successful deployments, failures, or preventive rollbacks:
 ./lamo telegram --token "<BOT_TOKEN>" --chat-id "<CHAT_ID>" --test
 ```
 
+For GitHub repositories that deploy only after CI, set `"ci_failure_alerts": true` in the app's
+`app.json` and keep automatic deployments enabled. A GitHub Actions `workflow_run` listener can
+publish a lightweight tag named `bover-ci-failure/<phase>/<run-id>/<attempt>/<pr-number>` when
+validation, auto-merge, or production promotion fails. Use `validation`, `merge`, or `production`
+for the phase and `0` when there is no PR. Bover reads the tags with the app's existing Git deploy
+key and sends each failure once to the configured Telegram chat, with a link to the Actions run.
+
 ---
 
 ## 11. Storage Monitoring and Historical Differentials (`lamo disk`)

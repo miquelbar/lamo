@@ -916,6 +916,40 @@ class TestBoverCronScheduler(unittest.TestCase):
 
 
 class TestGitSyncDeployment(unittest.TestCase):
+    def test_ci_failure_alerts_retry_and_deduplicate_with_pr_and_run_links(self):
+        failure = "refs/tags/bover-ci-failure/validation/125/1/42"
+        refs = {failure: "1234567", "refs/tags/bover-ci-failure/invalid/126/1/0": "1234567"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(bover_mod, "DB_PATH", Path(tmp) / "test.db"), \
+             patch.object(bover_mod, "send_telegram", side_effect=[False, True]) as telegram:
+            for _ in range(3):
+                bover_mod.notify_ci_failures("demo", "git@github.com-demo:owner/repo.git", refs)
+            self.assertEqual(telegram.call_count, 2)
+            message = telegram.call_args.args[0]
+            self.assertIn("https://github.com/owner/repo/pull/42", message)
+            self.assertIn("https://github.com/owner/repo/actions/runs/125", message)
+
+    def test_autodeploy_polls_ci_alerts_even_when_the_deployed_commit_matches(self):
+        branch = "refs/heads/production"
+        failure = "refs/tags/bover-ci-failure/production/125/1/0"
+        config = {
+            "name": "demo", "repo": "git@github.com:owner/repo.git", "branch": "production",
+            "auto_deploy": True, "ci_failure_alerts": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "app.json"
+            config_path.write_text(json.dumps(config))
+            with patch.object(bover_mod, "get_all_app_configs", return_value=[config_path]), \
+                 patch.object(bover_mod, "load_deploy_journal", return_value=None), \
+                 patch.object(bover_mod, "load_app_state", return_value={"commit": "1234567"}), \
+                 patch.object(bover_mod, "run_cmd", return_value=f"1234567\t{branch}\n7654321\t{failure}") as run, \
+                 patch.object(bover_mod, "notify_ci_failures") as notify, \
+                 patch.object(bover_mod, "deploy_app") as deploy:
+                bover_mod.check_autodeploy()
+            self.assertIn("'refs/tags/bover-ci-failure/*'", run.call_args.args[0])
+            notify.assert_called_once_with("demo", config["repo"], {branch: "1234567", failure: "7654321"})
+            deploy.assert_not_called()
+
     def test_automatic_failure_alerts_distinguish_phases_and_reset_after_success(self):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(bover_mod, "DB_PATH", Path(tmp) / "test.db"), \

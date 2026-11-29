@@ -61,6 +61,10 @@ CADDY_CONTAINER = "caddy-gateway"
 DOCKER_SOCKET_PATH = "/var/run/docker.sock"
 CONFIG_FILENAMES = ["app.json", "service.json"]
 DRAIN_SECONDS = 5
+CI_FAILURE_TAG_PREFIX = "refs/tags/bover-ci-failure/"
+CI_FAILURE_TAG = re.compile(
+    re.escape(CI_FAILURE_TAG_PREFIX) + r"(validation|merge|production)/([1-9][0-9]*)/([1-9][0-9]*)/(0|[1-9][0-9]*)"
+)
 
 
 def validate_app_name(name: str) -> str:
@@ -1908,6 +1912,7 @@ def remove_app(name, keep_data=False, force=False):
     with get_db() as conn:
         conn.execute("DELETE FROM deployments WHERE app = ?", (name,))
         conn.execute("DELETE FROM deployment_failure_alerts WHERE app = ?", (name,))
+        conn.execute("DELETE FROM ci_failure_alerts WHERE app = ?", (name,))
         conn.execute("DELETE FROM app_disk_metrics WHERE app = ?", (name,))
         conn.execute("DELETE FROM app_visits WHERE app = ?", (name,))
         conn.execute("DELETE FROM cron_executions WHERE app = ?", (name,))
@@ -1980,13 +1985,23 @@ def check_autodeploy():
             remote_target = repo.replace("github.com:", f"{alias_host}:") if repo and "github.com:" in repo else (repo or "origin")
 
         remote_ref = f"refs/heads/{branch}"
-        cmd = f"git ls-remote {remote_target} {remote_ref}"
+        refs = [remote_ref]
+        ci_alerts = data.get("ci_failure_alerts") is True
+        if ci_alerts:
+            refs.append(f"{CI_FAILURE_TAG_PREFIX}*")
+        cmd = shlex.join(["git", "ls-remote", "--refs", remote_target, *refs])
         try:
             out = run_cmd(cmd, capture=True, cwd=app_dir if (app_dir / ".git").exists() else None)
-            if not out:
-                continue
-            remote_sha = out.split()[0].strip()[:7]
         except Exception:
+            continue
+        remote_refs = dict(line.split("\t", 1)[::-1] for line in out.splitlines() if "\t" in line)
+        if ci_alerts:
+            try:
+                notify_ci_failures(name, repo, remote_refs)
+            except (OSError, sqlite3.Error) as exc:
+                print(f"[CI Alert] Could not process notifications for '{name}': {exc}", file=sys.stderr)
+        remote_sha = remote_refs.get(remote_ref, "")[:7]
+        if not remote_sha:
             continue
 
         state = load_app_state(name)
@@ -2069,6 +2084,13 @@ def init_db():
                 commit_hash TEXT NOT NULL,
                 error_message TEXT NOT NULL,
                 PRIMARY KEY (app, phase)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ci_failure_alerts (
+                app TEXT NOT NULL,
+                ref TEXT NOT NULL,
+                PRIMARY KEY (app, ref)
             )
         """)
         legacy_alerts = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'git_sync_alerts'"
@@ -2318,6 +2340,42 @@ def send_telegram(text):
     except Exception as e:
         print(f"[Telegram] Notice: could not deliver alert: {e}")
         return False
+
+
+def notify_ci_failures(app, repo, remote_refs):
+    """Forward failed GitHub Actions runs using the repository's existing read-only Git access."""
+    github_repo = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com(?:-[\w-]+)?:)([\w.-]+/[\w.-]+?)(?:\.git)?",
+        repo or "",
+    )
+    failures = [match for ref in remote_refs if (match := CI_FAILURE_TAG.fullmatch(ref))]
+    if not github_repo or not failures:
+        return
+
+    url = f"https://github.com/{github_repo[1]}"
+    phases = {
+        "validation": "Validación del parche de Dependabot",
+        "merge": "Fusión automática de Dependabot",
+        "production": "Validación o promoción a producción",
+    }
+    init_db()
+    with get_db() as db:
+        sent = {row[0] for row in db.execute("SELECT ref FROM ci_failure_alerts WHERE app = ?", (app,))}
+    for failure in failures:
+        phase, run, attempt, pr = failure.groups()
+        ref = failure[0]
+        if ref in sent:
+            continue
+        pr_link = f'\n<a href="{url}/pull/{pr}">PR #{pr}</a>' if pr != "0" else ""
+        text = (
+            "⚠️ <b>ES BOVER · GITHUB ACTIONS BLOQUEÓ EL DESPLIEGUE</b>\n"
+            f"📦 <b>App:</b> <code>{html.escape(app)}</code>\n"
+            f"<b>Fase:</b> {phases[phase]}{pr_link}\n"
+            f'<a href="{url}/actions/runs/{run}">Ver GitHub Actions (intento {attempt})</a>'
+        )
+        if send_telegram(text):
+            with get_db() as db:
+                db.execute("INSERT OR IGNORE INTO ci_failure_alerts (app, ref) VALUES (?, ?)", (app, ref))
 
 
 def notify_deploy_success(app, slot, commit, commit_msg, domain, duration, triggered_by):

@@ -22,8 +22,9 @@ chmod 0440 /etc/sudoers.d/bover-test
 upstream=/opt/apps/upstream
 app=/opt/apps/demo
 git_as_bover() {
-    runuser -u bover -- git "$@"
+    runuser -u bover -- env HOME=/opt/apps git -C /opt/apps "$@"
 }
+cd /opt/apps
 git_as_bover -C "$upstream" init -q -b main
 commit() {
     git_as_bover -C "$upstream" -c user.name=Harness -c user.email=harness@example.test \
@@ -54,7 +55,7 @@ cat /opt/apps/fetch-error
 grep -F 'insufficient permission for adding an object to repository database .git/objects' /opt/apps/fetch-error
 
 sync_checkout() {
-    runuser -u bover -- env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/apps python3 - <<'PY' |
+    runuser -u bover -- env HOME=/opt/apps PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/apps python3 - <<'PY' |
 from pathlib import Path
 from bover_cli import git_sync
 

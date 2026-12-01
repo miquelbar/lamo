@@ -124,7 +124,7 @@ To prevent giving your entire GitHub account access to the server:
 * **Docker Container Log Boundaries:** The Docker daemon enforces hard rotation per container (default: `DOCKER_LOG_MAX_SIZE="10m"`, `DOCKER_LOG_MAX_FILES="3"`), capping container log storage at 30 MB per container.
 * **Computational Resource Boundaries:** Applications are provisioned with default computational ceilings (`cpus: 0.5`, `mem_limit: 512m`) in `app.json`, fully configurable per application via CLI flags or JSON config.
 * **Smart SSH Intrusion Alerts & Fingerprint Whitelisting:** With `ExposeAuthInfo yes`, `/etc/ssh/sshrc` inspects the connecting public key fingerprint. Authorized admin key logins run completely silent with zero alerts; unauthorized keys or rogue sessions immediately dispatch an encrypted Telegram alert. In parallel, Fail2ban notifies Telegram when an external attacker is banned after 3 failed attempts.
-* **Out-of-band KVM / VNC Console Login Alerts:** Directly hooked into PAM (`/etc/pam.d/login`) via `pam_exec.so` (`/usr/local/bin/bover-console-alert`). Because direct hardware console logins bypass SSH entirely, any session opened via provider web VNC/KVM (such as Netcup CCP/SCP) triggers an immediate high-priority Telegram alert with the terminal (e.g. `tty1`) and authenticated user.
+* **Out-of-band KVM / VNC Console Login Alerts:** Directly hooked into PAM (`/etc/pam.d/login`) via `pam_exec.so` (`/usr/local/bin/bover-console-alert`). Because direct hardware console logins bypass SSH entirely, any session opened via your VPS provider's web VNC/KVM console triggers an immediate high-priority Telegram alert with the terminal (e.g. `tty1`) and authenticated user.
 
 ---
 
@@ -164,6 +164,7 @@ To prevent giving your entire GitHub account access to the server:
     ├── 09-cis-hardening.sh           # CIS Benchmark hardening suite (OS, SSH, Docker)
     ├── 10-setup-gateway-and-cli.sh   # Deploys Caddy ALB and installs 'bover' daemon
     ├── 11-setup-swap-and-memory.sh   # 2GB swapfile and vm.swappiness tuning
+    ├── 12-setup-crowdsec.sh          # CrowdSec IPS engine + nftables bouncer (SSH & Caddy)
     ├── bover-cli.py                  # Source code for 'bover' server daemon
     ├── bover-helper.sh               # Scoped helper for per-app user and permission management
     ├── generate_branding.py          # Script generating image assets in assets/
@@ -275,6 +276,14 @@ The platform includes an automated idempotency engine based on SHA-256 checksums
   node-1 *         192.0.2.10:2245          admin      docker     ONLINE         1 apps           Default Node
   ----------------------------------------------------------------------------------------------------------
   * Default active node. Switch with 'lamo node use <name>' or target with '-n <name>'.
+  ```
+
+* **View or update node settings (including zero-lockout live SSH port & key migration):**
+  ```bash
+  ./lamo node settings                       # Inspect active node settings (alias: ./lamo settings)
+  ./lamo node settings --ssh-port 61420      # Safely migrate SSH port (dual-port verify + Fail2ban sync)
+  ./lamo node settings --ssh-key ~/.ssh/id_ed25519 --replace-keys  # Safely migrate SSH key (Ed25519/RSA/ECDSA)
+  ./lamo node settings --ssh-port 61420 --local-only  # Update inventory/nodes.json & config.env only
   ```
 
 * **Inspect node provisioning state and checksums:**
@@ -631,14 +640,14 @@ You can inspect and verify any remote backup in a sandboxed temporary directory 
 ```bash
 # List all remote backup archives stored in Cloudflare R2
 ./lamo app backup list
-./lamo app backup list horify
+./lamo app backup list myapp
 
 # Download latest backup from R2 and perform deep sandbox verification
-./lamo app backup verify horify
-./lamo app backup verify workdoku
+./lamo app backup verify myapp
+./lamo app backup verify billing-api
 
 # Trigger immediate backup for one or all applications
-./lamo app backup run horify
+./lamo app backup run myapp
 ./lamo app backup all
 
 # Configure Cloudflare R2 credentials
@@ -664,7 +673,7 @@ To prevent backups from accumulating indefinitely and exhausting VPS disk space:
 ./lamo app backup prune
 
 # Rotate with a custom retention window (e.g. 3 days) for a specific app
-./lamo app backup prune horify --days 3
+./lamo app backup prune myapp --days 3
 ```
 
 ### E. Resilient Backup Retries (3 Attempts Spaced 1 Hour Apart)
@@ -698,10 +707,10 @@ Containerized applications run isolated libraries and base images that standard 
 ./lamo app audit
 
 # Audit a specific application
-./lamo app audit horify
+./lamo app audit myapp
 
 # Audit and dispatch Telegram alert if vulnerabilities are found
-./lamo app audit horify --notify
+./lamo app audit myapp --notify
 ```
 
 ---

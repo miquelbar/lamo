@@ -10,6 +10,7 @@ import sys
 import os
 import re
 import json
+import time
 import shlex
 import argparse
 import subprocess
@@ -227,6 +228,445 @@ def save_nodes_registry(data):
         json.dump(data, f, indent=2)
 
 
+def validate_ssh_port(port) -> int:
+    """Validate that an SSH port is an integer within TCP range 1..65535."""
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid SSH port '{port}'. Must be an integer between 1 and 65535.")
+    if port_int < 1 or port_int > 65535:
+        raise ValueError(f"Invalid SSH port '{port_int}'. Must be between 1 and 65535.")
+    return port_int
+
+
+def update_config_env_var(key: str, value: str) -> bool:
+    """Update or append a KEY=\"value\" entry in the active config.env preserving comments and order."""
+    config_file = get_active_config_path()
+    if not config_file.exists():
+        return False
+
+    raw = config_file.read_text()
+    lines = raw.splitlines(keepends=True)
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    new_line = f'{key}="{value}"\n'
+    updated = False
+    new_lines = []
+    for line in lines:
+        if not updated and pattern.match(line):
+            new_lines.append(new_line)
+            updated = True
+        else:
+            new_lines.append(line)
+
+    if not updated:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        new_lines.append(new_line)
+
+    config_file.write_text("".join(new_lines))
+    return True
+
+
+def close_ssh_mux(cfg):
+    """Close and remove any cached SSH ControlMaster sockets for this node."""
+    node_name = cfg.get("NODE_NAME", "default")
+    node_socket = SSH_MUX_DIR / f"{node_name}.sock"
+    if node_socket.exists():
+        subprocess.run(
+            [
+                "ssh", "-O", "exit",
+                "-o", f"ControlPath={node_socket}",
+                f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            node_socket.unlink(missing_ok=True)
+        except Exception:
+            pass
+    # Also remove any state.py hashed sockets in SSH_MUX_DIR so future commands reconnect cleanly
+    try:
+        for sock in SSH_MUX_DIR.iterdir():
+            if sock.is_socket():
+                try:
+                    sock.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def resolve_ssh_key_paths(key_spec: str):
+    """Expand an SSH private or public key path into (priv_path, pub_path) Path objects."""
+    expanded = os.path.expandvars(os.path.expanduser(str(key_spec).strip()))
+    p = Path(expanded)
+    if p.suffix == ".pub":
+        return p.with_suffix(""), p
+    return p, Path(f"{expanded}.pub")
+
+
+def get_ssh_identity_opts(cfg):
+    """Return ['-i', priv_key, '-o', 'IdentitiesOnly=yes'] if node specifies an existing SSH key."""
+    key_spec = cfg.get("SSH_KEY")
+    if not key_spec:
+        return []
+    priv_path, _ = resolve_ssh_key_paths(key_spec)
+    if priv_path.exists():
+        return ["-i", str(priv_path), "-o", "IdentitiesOnly=yes"]
+    return []
+
+
+def probe_ssh_port(host: str, user: str, port: int, timeout: int = 6, identity_file=None) -> bool:
+    """Test direct (non-multiplexed) key-based SSH connectivity on a specific port."""
+    cmd = [
+        "ssh",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"ConnectTimeout={timeout}",
+        "-o", "LogLevel=ERROR",
+    ]
+    if identity_file:
+        cmd.extend(["-i", str(identity_file), "-o", "IdentitiesOnly=yes"])
+    cmd.extend([
+        "-p", str(port),
+        f"{user}@{host}",
+        "echo PORT_OK",
+    ])
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return res.returncode == 0 and "PORT_OK" in (res.stdout or "")
+
+
+def _build_ssh_port_apply_script(ports, admin_user: str, update_fail2ban: bool = False) -> str:
+    """Build an idempotent root bash script to configure ssh.socket, sshd_config.d, and Fail2ban ports."""
+    ports_str = " ".join(str(int(p)) for p in ports)
+    f2b_flag = "1" if update_fail2ban else "0"
+    admin_q = shlex.quote(admin_user)
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+
+ADMIN_USER={admin_q}
+PORTS=({ports_str})
+UPDATE_F2B={f2b_flag}
+
+USER_KEYS="/home/${{ADMIN_USER}}/.ssh/authorized_keys"
+if [[ ! -s "${{USER_KEYS}}" ]] || ! grep -qE "^(ssh-rsa|ssh-ed25519|ecdsa-)" "${{USER_KEYS}}"; then
+    echo "ERROR: Valid SSH authorized_keys not found for ${{ADMIN_USER}} (${{USER_KEYS}}). Aborting." >&2
+    exit 1
+fi
+
+if systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket; then
+    mkdir -p /etc/systemd/system/ssh.socket.d
+    {{
+        echo "[Socket]"
+        echo "ListenStream="
+        for p in "${{PORTS[@]}}"; do
+            echo "ListenStream=${{p}}"
+        done
+    }} > /etc/systemd/system/ssh.socket.d/listen.conf
+fi
+
+mkdir -p /etc/ssh/sshd_config.d
+python3 - "${{PORTS[@]}}" <<'PYEOF'
+import sys, re
+from pathlib import Path
+
+ports = sys.argv[1:]
+port_block = "\\n".join(f"Port {{p}}" for p in ports) + "\\n"
+
+def update_port_file(path_str, create_if_missing=False):
+    p = Path(path_str)
+    if not p.exists():
+        if create_if_missing:
+            p.write_text("# Managed by lamo\\n" + port_block)
+        return
+    lines = p.read_text().splitlines(keepends=True)
+    new_lines = []
+    inserted = False
+    for line in lines:
+        if re.match(r"^\\s*Port\\s+\\d+\\s*$", line):
+            if not inserted:
+                new_lines.append(port_block)
+                inserted = True
+            continue
+        new_lines.append(line)
+    if not inserted:
+        new_lines.insert(0, port_block)
+    p.write_text("".join(new_lines))
+
+update_port_file("/etc/ssh/sshd_config.d/99-hardening.conf", create_if_missing=True)
+update_port_file("/etc/ssh/sshd_config.d/99-cis-hardening.conf", create_if_missing=False)
+PYEOF
+
+sshd -t
+
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    for p in "${{PORTS[@]}}"; do
+        ufw allow "${{p}}/tcp" >/dev/null 2>&1 || true
+    done
+fi
+
+systemctl daemon-reload
+if systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket; then
+    systemctl restart ssh.socket
+fi
+if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
+    systemctl restart ssh
+elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
+    systemctl restart sshd
+fi
+
+if [[ "${{UPDATE_F2B}}" == "1" ]] && [[ -f /etc/fail2ban/jail.d/sshd-custom.conf ]]; then
+    FINAL_PORT="${{PORTS[0]}}"
+    python3 - "${{FINAL_PORT}}" <<'PYEOF'
+import sys, re
+from pathlib import Path
+
+port = sys.argv[1]
+f = Path("/etc/fail2ban/jail.d/sshd-custom.conf")
+text = f.read_text()
+text = re.sub(r"(?m)^(\\s*port\\s*=\\s*).*$", rf"\\g<1>{{port}}", text)
+text = re.sub(r'bover-telegram\\[port="[^"]*"\\]', f'bover-telegram[port="{{port}}"]', text)
+f.write_text(text)
+PYEOF
+    systemctl restart fail2ban 2>/dev/null || true
+fi
+"""
+
+
+def _run_remote_sudo_script(host: str, user: str, port: int, script: str, identity_file=None) -> subprocess.CompletedProcess:
+    """Execute a bash script remotely as root over a direct (non-multiplexed) SSH connection."""
+    cmd = [
+        "ssh",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        "-o", "LogLevel=ERROR",
+    ]
+    if identity_file:
+        cmd.extend(["-i", str(identity_file), "-o", "IdentitiesOnly=yes"])
+    cmd.extend([
+        "-p", str(port),
+        f"{user}@{host}",
+        "sudo bash -s",
+    ])
+    return subprocess.run(
+        cmd,
+        input=script,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _sync_remote_state_ssh_port(host: str, user: str, port: int) -> None:
+    """Update SSH_PORT in existing /etc/node-state.json step args records if present."""
+    sync_script = f"""python3 - <<'PYEOF'
+import json, os
+sf = '/etc/node-state.json'
+if os.path.exists(sf):
+    try:
+        with open(sf) as f:
+            data = json.load(f)
+        changed = False
+        for step_id in ('step-ssh', 'step-system', 'step-cis'):
+            rec = data.get(step_id)
+            if isinstance(rec, dict):
+                args = rec.get('args')
+                if isinstance(args, dict):
+                    args['SSH_PORT'] = '{int(port)}'
+                    changed = True
+        if changed:
+            with open(sf, 'w') as f:
+                json.dump(data, f, indent=2)
+    except Exception:
+        pass
+PYEOF
+"""
+    _run_remote_sudo_script(host, user, port, sync_script)
+
+
+def migrate_node_ssh_port(cfg, new_port: int) -> bool:
+    """
+    Safely migrate a live node's SSH port using a zero-lockout 3-phase flow:
+    1. Bind BOTH old and new ports (after sshd -t validation).
+    2. Probe connectivity on the new port from this client; auto-rollback if unreachable.
+    3. Remove old port, update Fail2ban jail, and verify final single-port access.
+    """
+    host = cfg["SERVER_IP"]
+    admin_user = cfg["ADMIN_USER"]
+    old_port = int(cfg["SSH_PORT"])
+    node_name = cfg.get("NODE_NAME", host)
+
+    if old_port == new_port:
+        print(f"{GREEN}✓ Node '{node_name}' is already configured to use SSH port {new_port}.{RESET}")
+        return True
+
+    print(f"\n==> Migrating SSH port on {GOLD}{node_name}{RESET} ({CYAN}{host}{RESET}): {BOLD}{old_port} -> {new_port}{RESET}")
+    close_ssh_mux(cfg)
+
+    # Pre-flight check: verify old port (or detect if server is already listening on new port)
+    already_on_new = False
+    if not probe_ssh_port(host, admin_user, old_port):
+        if probe_ssh_port(host, admin_user, new_port):
+            print(f"{GOLD}⚡ Server is already reachable on port {new_port} (port {old_port} is closed). Finalizing config & Fail2ban...{RESET}")
+            already_on_new = True
+        else:
+            print(f"{RED}✗ Cannot reach {admin_user}@{host} on current port {old_port} (nor on {new_port}).{RESET}")
+            print(f"  Verify connectivity or use '{CYAN}--local-only{RESET}' to update local settings without touching the server.")
+            return False
+
+    if not already_on_new:
+        # Phase 1: Open new port alongside old port
+        print(f"  [1/3] Enabling dual-port SSH listening ({old_port} + {new_port})...")
+        phase1_script = _build_ssh_port_apply_script([old_port, new_port], admin_user, update_fail2ban=False)
+        res1 = _run_remote_sudo_script(host, admin_user, old_port, phase1_script)
+        if res1.returncode != 0:
+            err = (res1.stderr or res1.stdout or "").strip()
+            print(f"{RED}✗ Phase 1 failed on port {old_port}: {err}{RESET}")
+            return False
+
+        # Phase 2: Verify new port before closing old port
+        print(f"  [2/3] Verifying SSH connectivity on new port {new_port}...")
+        new_port_ok = False
+        for _ in range(3):
+            if probe_ssh_port(host, admin_user, new_port):
+                new_port_ok = True
+                break
+            time.sleep(1)
+
+        if not new_port_ok:
+            print(f"{RED}✗ Could not connect on new port {new_port}! Rolling back to port {old_port}...{RESET}")
+            rollback_script = _build_ssh_port_apply_script([old_port], admin_user, update_fail2ban=False)
+            rb_res = _run_remote_sudo_script(host, admin_user, old_port, rollback_script)
+            if rb_res.returncode == 0:
+                print(f"{GOLD}↩ Rollback succeeded: SSH remains safely on port {old_port}.{RESET}")
+            else:
+                print(f"{RED}⚠ Automatic rollback returned an error; port {old_port} should still be open — verify manually.{RESET}")
+            print(f"{DIM}  Hint: Check if your VPS provider firewall blocks TCP port {new_port}.{RESET}")
+            return False
+        print(f"  {GREEN}✓ New port {new_port} verified reachable!{RESET}")
+
+    # Phase 3: Finalize single new port & update Fail2ban
+    print(f"  [3/3] Closing old port {old_port} and updating Fail2ban to port {new_port}...")
+    phase3_script = _build_ssh_port_apply_script([new_port], admin_user, update_fail2ban=True)
+    res3 = _run_remote_sudo_script(host, admin_user, new_port, phase3_script)
+    if res3.returncode != 0:
+        err = (res3.stderr or res3.stdout or "").strip()
+        print(f"{RED}✗ Phase 3 finalization failed on port {new_port}: {err}{RESET}")
+        return False
+
+    close_ssh_mux(cfg)
+    if not probe_ssh_port(host, admin_user, new_port):
+        print(f"{RED}✗ Final verification on port {new_port} failed!{RESET}")
+        return False
+
+    _sync_remote_state_ssh_port(host, admin_user, new_port)
+    print(f"{GREEN}✓ SSH port successfully migrated to {new_port} (Fail2ban updated, port {old_port} closed).{RESET}")
+    return True
+
+
+def migrate_node_ssh_key(cfg, new_key_spec: str, replace_existing: bool = False) -> bool:
+    """
+    Safely authorize (and optionally switch exclusively to) a chosen local SSH key
+    (Ed25519, RSA, ECDSA...) using a zero-lockout 2-phase verification flow.
+    """
+    priv_path, pub_path = resolve_ssh_key_paths(new_key_spec)
+    if not pub_path.exists() or pub_path.stat().st_size == 0:
+        print(f"{RED}✗ Public key file not found or empty: {pub_path}{RESET}")
+        return False
+    if not priv_path.exists():
+        print(f"{RED}✗ Matching private key file not found: {priv_path}{RESET}")
+        return False
+
+    pub_content = pub_path.read_text().strip()
+    if not re.match(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+)\s+\S+", pub_content):
+        print(f"{RED}✗ File does not contain a valid OpenSSH public key: {pub_path}{RESET}")
+        return False
+
+    host = cfg["SERVER_IP"]
+    admin_user = cfg["ADMIN_USER"]
+    port = int(cfg["SSH_PORT"])
+    node_name = cfg.get("NODE_NAME", host)
+    cur_identity = None
+    if cfg.get("SSH_KEY"):
+        cur_priv, _ = resolve_ssh_key_paths(cfg["SSH_KEY"])
+        if cur_priv.exists():
+            cur_identity = str(cur_priv)
+
+    print(f"\n==> Configuring SSH key on {GOLD}{node_name}{RESET} ({CYAN}{host}:{port}{RESET}): {BOLD}{pub_path.name}{RESET}")
+    close_ssh_mux(cfg)
+
+    # Phase 1: Ensure the new public key is authorized (without removing existing keys yet)
+    key_q = shlex.quote(pub_content)
+    user_q = shlex.quote(admin_user)
+    add_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+ADMIN_USER={user_q}
+PUB_KEY={key_q}
+SSH_DIR="/home/${{ADMIN_USER}}/.ssh"
+AUTH_KEYS="${{SSH_DIR}}/authorized_keys"
+mkdir -p "${{SSH_DIR}}"
+chmod 700 "${{SSH_DIR}}"
+touch "${{AUTH_KEYS}}"
+if ! grep -qxF "${{PUB_KEY}}" "${{AUTH_KEYS}}"; then
+    printf '%s\\n' "${{PUB_KEY}}" >> "${{AUTH_KEYS}}"
+fi
+chmod 600 "${{AUTH_KEYS}}"
+chown -R "${{ADMIN_USER}}:${{ADMIN_USER}}" "${{SSH_DIR}}"
+"""
+    print(f"  [1/2] Authorizing {pub_path.name} on {admin_user}@{host}...")
+    res_add = _run_remote_sudo_script(host, admin_user, port, add_script, identity_file=cur_identity)
+    if res_add.returncode != 0:
+        # Maybe the server already only accepts the new key
+        if not probe_ssh_port(host, admin_user, port, identity_file=str(priv_path)):
+            err = (res_add.stderr or res_add.stdout or "").strip()
+            print(f"{RED}✗ Failed to authorize {pub_path.name} on {host}:{port}: {err}{RESET}")
+            return False
+
+    # Phase 2: Verify direct login using ONLY the new private key
+    print(f"  [2/2] Verifying passwordless SSH login using ONLY {priv_path.name}...")
+    if not probe_ssh_port(host, admin_user, port, identity_file=str(priv_path)):
+        print(f"{RED}✗ Could not authenticate with {priv_path}. Existing authorized_keys were preserved.{RESET}")
+        return False
+    print(f"  {GREEN}✓ Verified login with {priv_path.name}!{RESET}")
+
+    # Optional Phase 3: Replace authorized_keys with ONLY the newly verified key
+    if replace_existing:
+        print(f"  [3/3] Removing previous keys from authorized_keys (exclusive {pub_path.name})...")
+        replace_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+ADMIN_USER={user_q}
+PUB_KEY={key_q}
+SSH_DIR="/home/${{ADMIN_USER}}/.ssh"
+AUTH_KEYS="${{SSH_DIR}}/authorized_keys"
+printf '%s\\n' "${{PUB_KEY}}" > "${{AUTH_KEYS}}"
+chmod 600 "${{AUTH_KEYS}}"
+chown "${{ADMIN_USER}}:${{ADMIN_USER}}" "${{AUTH_KEYS}}"
+"""
+        res_rep = _run_remote_sudo_script(host, admin_user, port, replace_script, identity_file=str(priv_path))
+        if res_rep.returncode != 0:
+            err = (res_rep.stderr or res_rep.stdout or "").strip()
+            print(f"{RED}✗ Failed to replace authorized_keys: {err}{RESET}")
+            return False
+        if not probe_ssh_port(host, admin_user, port, identity_file=str(priv_path)):
+            print(f"{RED}✗ Post-replacement SSH verification failed!{RESET}")
+            return False
+        print(f"  {GREEN}✓ Exclusive key '{pub_path.name}' active and verified!{RESET}")
+
+    close_ssh_mux(cfg)
+    return True
+
+
 def resolve_active_node(base_cfg, target_node_name=None):
     """Resolve target cattle node configuration for execution."""
     reg = get_nodes_registry(base_cfg)
@@ -269,6 +709,8 @@ def resolve_active_node(base_cfg, target_node_name=None):
 
     runtime_val = node_data.get("container_runtime", node_data.get("runtime", base_cfg.get("CONTAINER_RUNTIME", "docker")))
     cfg["CONTAINER_RUNTIME"] = str(runtime_val).lower()
+    if node_data.get("ssh_key"):
+        cfg["SSH_KEY"] = str(node_data["ssh_key"])
 
     return cfg, reg
 
@@ -288,9 +730,11 @@ def get_ssh_mux_opts(cfg):
 def run_ssh(cfg, remote_cmd, interactive=False, capture=False, check=True):
     """Execute command on remote cattle node over multiplexed SSH."""
     mux_opts = get_ssh_mux_opts(cfg)
+    id_opts = get_ssh_identity_opts(cfg)
     ssh_cmd = [
         "ssh",
         *mux_opts,
+        *id_opts,
         "-p", str(cfg["SSH_PORT"]),
     ]
     if interactive:
@@ -362,6 +806,8 @@ def get_node_env(cfg):
     env["DOCKER_LOG_MAX_SIZE"] = str(cfg.get("DOCKER_LOG_MAX_SIZE", "10m"))
     env["DOCKER_LOG_MAX_FILES"] = str(cfg.get("DOCKER_LOG_MAX_FILES", "3"))
     env["CONTAINER_RUNTIME"] = str(cfg.get("CONTAINER_RUNTIME", "docker")).lower()
+    if cfg.get("SSH_KEY"):
+        env["SSH_KEY"] = str(cfg["SSH_KEY"])
     return env
 
 
@@ -371,8 +817,12 @@ def cmd_status(cfg):
     subprocess.run([sys.executable, str(state_script), "status"], cwd=BASE_DIR, env=get_node_env(cfg))
 
 
-def ensure_local_ssh_key() -> Path:
-    """Locate an existing local SSH public key or generate an ed25519 key pair automatically."""
+def ensure_local_ssh_key(preferred_key=None) -> Path:
+    """Locate the user's preferred local SSH public key (Ed25519/RSA/ECDSA) or generate an ed25519 key pair."""
+    if preferred_key:
+        _, pref_pub = resolve_ssh_key_paths(preferred_key)
+        if pref_pub.exists() and pref_pub.stat().st_size > 0:
+            return pref_pub
     ssh_dir = Path.home() / ".ssh"
     ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for key_name in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
@@ -446,7 +896,7 @@ def ensure_ssh_login_and_key(cfg) -> bool:
         return True
 
     # 3. Fresh VPS: copy local SSH public key to bootstrap user (prompts for root password once)
-    pub_key_path = ensure_local_ssh_key()
+    pub_key_path = ensure_local_ssh_key(cfg.get("SSH_KEY") or cfg.get("LOCAL_SSH_PUBKEY"))
     pub_key_content = pub_key_path.read_text().strip()
     print(
         f"\n{GOLD}⚡ Initial VPS Login Setup:{RESET} Installing your SSH key ({CYAN}{pub_key_path.name}{RESET}) "
@@ -676,9 +1126,11 @@ def cmd_update_node(cfg):
     """Upload latest bover CLI and helper to the targeted cattle node."""
     print(f"==> Uploading latest 'bover' CLI and helper to node {GOLD}{cfg.get('NODE_NAME')}{RESET} ({cfg['SERVER_IP']})...")
     mux_opts = get_ssh_mux_opts(cfg)
+    id_opts = get_ssh_identity_opts(cfg)
     scp_cmd = [
         "scp",
         *mux_opts,
+        *id_opts,
         "-P", str(cfg["SSH_PORT"]),
         str(BASE_DIR / "scripts" / "bover-cli.py"),
         f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:/tmp/bover-cli.py",
@@ -699,6 +1151,7 @@ def cmd_update_node(cfg):
         scp_helper = [
             "scp",
             *mux_opts,
+            *id_opts,
             "-P", str(cfg["SSH_PORT"]),
             str(helper_path),
             f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:/tmp/bover-helper.sh",
@@ -866,6 +1319,197 @@ def cmd_list_apps_multi(base_cfg, target_node_name=None):
         print("")
 
 
+def cmd_node_settings(base_cfg, args):
+    """View or update node settings (including safe zero-lockout live SSH port migration)."""
+    target = getattr(args, "target_name", None) or getattr(args, "target_node", None)
+    cfg, reg = resolve_active_node(base_cfg, target)
+    node_name = cfg["NODE_NAME"]
+    node_data = reg["nodes"][node_name]
+    is_default = (reg.get("default") == node_name)
+
+    ssh_port_arg = getattr(args, "ssh_port", None)
+    ssh_key_arg = getattr(args, "ssh_key", None)
+    replace_keys = bool(getattr(args, "replace_keys", False))
+    host_arg = getattr(args, "host", None)
+    user_arg = getattr(args, "user", None)
+    boot_user_arg = getattr(args, "bootstrap_user", None)
+    boot_port_arg = getattr(args, "bootstrap_port", None)
+    runtime_arg = getattr(args, "runtime", None)
+    notes_arg = getattr(args, "notes", None)
+    audit_days_arg = getattr(args, "audit_retention_days", None)
+    journald_mb_arg = getattr(args, "journald_max_use_mb", None)
+    docker_log_size_arg = getattr(args, "docker_log_max_size", None)
+    docker_log_files_arg = getattr(args, "docker_log_max_files", None)
+    local_only = bool(getattr(args, "local_only", False))
+
+    has_updates = any(
+        v is not None
+        for v in (
+            ssh_port_arg,
+            ssh_key_arg,
+            host_arg,
+            user_arg,
+            boot_user_arg,
+            boot_port_arg,
+            runtime_arg,
+            notes_arg,
+            audit_days_arg,
+            journald_mb_arg,
+            docker_log_size_arg,
+            docker_log_files_arg,
+        )
+    )
+
+    if not has_updates:
+        rows = [
+            ["Node", f"{node_name}{' *' if is_default else ''}"],
+            ["Host", str(cfg["SERVER_IP"])],
+            ["SSH Port", str(cfg["SSH_PORT"])],
+            ["SSH Key", str(cfg.get("SSH_KEY") or cfg.get("LOCAL_SSH_PUBKEY") or "auto (~/.ssh/id_ed25519 / id_rsa)")],
+            ["Admin User", str(cfg["ADMIN_USER"])],
+            ["Bootstrap", f"{cfg.get('BOOTSTRAP_USER', 'root')}@{cfg['SERVER_IP']}:{cfg.get('BOOTSTRAP_PORT', '22')}"],
+            ["Runtime", str(cfg.get("CONTAINER_RUNTIME", "docker"))],
+            ["Audit Retention", f"{cfg.get('USER_AUDIT_RETENTION_DAYS', '7')} days"],
+            ["Journald Max Use", f"{cfg.get('JOURNALD_MAX_USE_MB', '150')} MB"],
+            ["Docker Log Limits", f"{cfg.get('DOCKER_LOG_MAX_SIZE', '10m')} x {cfg.get('DOCKER_LOG_MAX_FILES', '3')} files"],
+            ["Notes", str(node_data.get("notes", "-"))],
+            ["Nodes Registry", str(get_active_nodes_path())],
+            ["Config Env", str(get_active_config_path())],
+        ]
+        hdr_line, sep_line, row_lines = format_table(["SETTING", "VALUE"], rows)
+        w = max(len(hdr_line), 68)
+        print(f"\n{BOLD}{'=' * w}{RESET}")
+        print(f" {GOLD}NODE SETTINGS{RESET} :: {CYAN}{node_name}{RESET}")
+        print(f"{BOLD}{'=' * w}{RESET}")
+        print(hdr_line)
+        print(sep_line)
+        for r in row_lines:
+            print(r)
+        print(f"{'-' * w}")
+        print(f"{DIM}Update SSH port safely: ./lamo node settings --ssh-port 61420{RESET}")
+        print(f"{DIM}Switch SSH key safely:  ./lamo node settings --ssh-key ~/.ssh/id_ed25519 --replace-keys{RESET}\n")
+        return
+
+    new_ssh_port = None
+    if ssh_port_arg is not None:
+        try:
+            new_ssh_port = validate_ssh_port(ssh_port_arg)
+        except ValueError as e:
+            print(f"{RED}ERROR: {e}{RESET}", file=sys.stderr)
+            sys.exit(1)
+
+        if str(new_ssh_port).startswith("22"):
+            print(f"{GOLD}⚠ Advisory: Port {new_ssh_port} starts with '22', which is commonly targeted by SSH scanners. Range 61000-65535 is recommended.{RESET}")
+        elif 32768 <= new_ssh_port <= 60999:
+            print(f"{GOLD}⚠ Advisory: Port {new_ssh_port} is inside Linux's default ephemeral range (32768-60999). Range 61000-65535 avoids ephemeral collisions.{RESET}")
+
+    new_boot_port = None
+    if boot_port_arg is not None:
+        try:
+            new_boot_port = validate_ssh_port(boot_port_arg)
+        except ValueError as e:
+            print(f"{RED}ERROR: {e}{RESET}", file=sys.stderr)
+            sys.exit(1)
+
+    # Apply live SSH port migration BEFORE saving local config so we never desync on failure
+    if new_ssh_port is not None and not local_only:
+        old_port = int(cfg["SSH_PORT"])
+        if old_port != new_ssh_port:
+            ok = migrate_node_ssh_port(cfg, new_ssh_port)
+            if not ok:
+                sys.exit(1)
+            cfg["SSH_PORT"] = str(new_ssh_port)
+
+    # Apply live SSH key authorization/migration BEFORE saving local config
+    if ssh_key_arg is not None and not local_only:
+        ok = migrate_node_ssh_key(cfg, ssh_key_arg, replace_existing=replace_keys)
+        if not ok:
+            sys.exit(1)
+
+    env_updates = {}
+    changes = []
+
+    if new_ssh_port is not None:
+        old_val = node_data.get("port", int(cfg["SSH_PORT"]))
+        node_data["port"] = new_ssh_port
+        env_updates["SSH_PORT"] = str(new_ssh_port)
+        changes.append(f"ssh_port: {old_val} -> {new_ssh_port}")
+    if ssh_key_arg is not None:
+        priv_path, pub_path = resolve_ssh_key_paths(ssh_key_arg)
+        old_val = node_data.get("ssh_key", "auto")
+        # Normalize home prefix to '~' for clean portable inventory storage
+        home_str = str(Path.home())
+        stored_priv = str(priv_path).replace(home_str, "~", 1) if str(priv_path).startswith(home_str) else str(priv_path)
+        stored_pub_env = str(pub_path).replace(home_str, "${HOME}", 1) if str(pub_path).startswith(home_str) else str(pub_path)
+        node_data["ssh_key"] = stored_priv
+        env_updates["LOCAL_SSH_PUBKEY"] = stored_pub_env
+        changes.append(f"ssh_key: {old_val} -> {stored_priv}")
+    if host_arg is not None:
+        old_val = node_data.get("host", "")
+        node_data["host"] = host_arg
+        env_updates["SERVER_IP"] = host_arg
+        changes.append(f"host: {old_val} -> {host_arg}")
+    if user_arg is not None:
+        old_val = node_data.get("user", "")
+        node_data["user"] = user_arg
+        env_updates["ADMIN_USER"] = user_arg
+        changes.append(f"user: {old_val} -> {user_arg}")
+    if boot_user_arg is not None:
+        old_val = node_data.get("bootstrap_user", "root")
+        node_data["bootstrap_user"] = boot_user_arg
+        env_updates["BOOTSTRAP_USER"] = boot_user_arg
+        changes.append(f"bootstrap_user: {old_val} -> {boot_user_arg}")
+    if new_boot_port is not None:
+        old_val = node_data.get("bootstrap_port", 22)
+        node_data["bootstrap_port"] = new_boot_port
+        env_updates["BOOTSTRAP_PORT"] = str(new_boot_port)
+        changes.append(f"bootstrap_port: {old_val} -> {new_boot_port}")
+    if runtime_arg is not None:
+        old_val = node_data.get("container_runtime", "docker")
+        node_data["container_runtime"] = str(runtime_arg).lower()
+        env_updates["CONTAINER_RUNTIME"] = str(runtime_arg).lower()
+        changes.append(f"runtime: {old_val} -> {str(runtime_arg).lower()}")
+    if notes_arg is not None:
+        node_data["notes"] = notes_arg
+        changes.append(f"notes: updated")
+    if audit_days_arg is not None:
+        node_data["audit_retention_days"] = int(audit_days_arg)
+        env_updates["USER_AUDIT_RETENTION_DAYS"] = str(audit_days_arg)
+        changes.append(f"audit_retention_days: {audit_days_arg}")
+    if journald_mb_arg is not None:
+        node_data["journald_max_use_mb"] = int(journald_mb_arg)
+        env_updates["JOURNALD_MAX_USE_MB"] = str(journald_mb_arg)
+        changes.append(f"journald_max_use_mb: {journald_mb_arg}")
+    if docker_log_size_arg is not None:
+        node_data["docker_log_max_size"] = str(docker_log_size_arg)
+        env_updates["DOCKER_LOG_MAX_SIZE"] = str(docker_log_size_arg)
+        changes.append(f"docker_log_max_size: {docker_log_size_arg}")
+    if docker_log_files_arg is not None:
+        node_data["docker_log_max_files"] = str(docker_log_files_arg)
+        env_updates["DOCKER_LOG_MAX_FILES"] = str(docker_log_files_arg)
+        changes.append(f"docker_log_max_files: {docker_log_files_arg}")
+
+    reg["nodes"][node_name] = node_data
+    save_nodes_registry(reg)
+
+    # Keep config.env synchronized when modifying the active default node (or matching host)
+    sync_env = is_default or (base_cfg.get("SERVER_IP") and base_cfg.get("SERVER_IP") == cfg.get("SERVER_IP"))
+    synced_env = False
+    if sync_env and env_updates:
+        for k, v in env_updates.items():
+            if update_config_env_var(k, v):
+                synced_env = True
+
+    print(f"{GREEN}✓ Updated settings for node '{node_name}':{RESET}")
+    for c in changes:
+        print(f"  • {c}")
+    print(f"  • Saved to: {CYAN}{get_active_nodes_path()}{RESET}")
+    if synced_env:
+        print(f"  • Synced:   {CYAN}{get_active_config_path()}{RESET}")
+    if local_only and new_ssh_port is not None:
+        print(f"{GOLD}  Note: --local-only was set; remote server SSH daemon was not modified.{RESET}")
+
+
 def cmd_node_action(base_cfg, args):
     """Handle node management subcommands."""
     reg = get_nodes_registry(base_cfg)
@@ -873,6 +1517,8 @@ def cmd_node_action(base_cfg, args):
 
     if action in (None, "list"):
         cmd_list_nodes(base_cfg)
+    elif action in ("settings", "config"):
+        cmd_node_settings(base_cfg, args)
     elif action == "status":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_name", None) or getattr(args, "target_node", None))
         cmd_status(cfg)
@@ -1133,7 +1779,7 @@ def cmd_app_action(base_cfg, args):
             run_ssh(cfg, f"sudo -u bover bover backup list {target_app}".strip())
         elif action_or_app in ("verify", "check", "test"):
             if not app_names:
-                print(f"{RED}ERROR: Application name required for 'backup verify <app>' (e.g. './lamo app backup verify horify').{RESET}")
+                print(f"{RED}ERROR: Application name required for 'backup verify <app>' (e.g. './lamo app backup verify myapp').{RESET}")
                 sys.exit(1)
             target_app = shlex.quote(validate_app_name(app_names[0]))
             key_arg = f"--key {shlex.quote(args.key)}" if getattr(args, "key", None) else ""
@@ -1231,6 +1877,8 @@ def main():
         epilog="""
 Examples:
   lamo node                      # List all server nodes and status
+  lamo node settings             # View node settings (SSH port, user, retention...)
+  lamo node settings --ssh-port 61420  # Safely migrate SSH port on live node
   lamo node status               # Inspect server provisioning state
   lamo node stats                # Display host system telemetry (CPU, RAM, Disk, Docker)
   lamo node setup                # Run pending provisioning steps on node
@@ -1256,9 +1904,26 @@ Examples:
 
     subparsers = parser.add_subparsers(
         dest="subcommand",
-        metavar="{setup,node,app,telegram}",
+        metavar="{setup,settings,node,app,telegram}",
         help="Command to execute",
     )
+
+    def _add_node_settings_args(p):
+        p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
+        p.add_argument("--ssh-port", "--port", "-p", dest="ssh_port", type=int, default=None, help="Set hardened SSH port (safely migrates live server unless --local-only)")
+        p.add_argument("--ssh-key", dest="ssh_key", default=None, help="Choose SSH key for this node (e.g. ~/.ssh/id_ed25519 or ~/.ssh/id_rsa)")
+        p.add_argument("--replace-keys", dest="replace_keys", action="store_true", help="With --ssh-key: remove previous keys from remote authorized_keys after verifying the new key")
+        p.add_argument("--host", default=None, help="Update node IP address or hostname")
+        p.add_argument("--user", "-u", default=None, help="Update hardened admin SSH user")
+        p.add_argument("--bootstrap-user", default=None, help="Update initial bootstrap SSH user")
+        p.add_argument("--bootstrap-port", type=int, default=None, help="Update initial bootstrap SSH port")
+        p.add_argument("--runtime", "--container-runtime", choices=["docker", "podman"], default=None, help="Update container runtime")
+        p.add_argument("--notes", default=None, help="Update node description/notes")
+        p.add_argument("--audit-retention-days", type=int, default=None, help="Update user audit log retention in days")
+        p.add_argument("--journald-max-use-mb", type=int, default=None, help="Update systemd journald max disk usage in MB")
+        p.add_argument("--docker-log-max-size", default=None, help="Update Docker container log max file size")
+        p.add_argument("--docker-log-max-files", default=None, help="Update Docker container log max rotated files")
+        p.add_argument("--local-only", action="store_true", help="Only update local inventory files (nodes.json/config.env) without migrating the live server")
 
     # 0. Top-level 'lamo setup' (First VPS Onboarding + Login + Automated Provisioning)
     top_setup_p = subparsers.add_parser(
@@ -1275,14 +1940,23 @@ Examples:
     top_setup_p.add_argument("--runtime", "--container-runtime", choices=["docker", "podman"], default=None, help="Container engine runtime (default: docker)")
     top_setup_p.add_argument("--force", "-f", action="store_true", help="Force re-running all provisioning steps")
 
+    # 0b. Top-level 'lamo settings' (View or configure node settings, including SSH port)
+    top_settings_p = subparsers.add_parser(
+        "settings",
+        help="View or update active node settings (e.g. SSH port with safe live migration)",
+    )
+    _add_node_settings_args(top_settings_p)
+
     # 1. Multi-Server & Node Management
     node_p = subparsers.add_parser(
         "node",
         aliases=["nodes", "server", "servers"],
-        help="Manage server nodes (status, stats, setup, apply, step, ping, ssh, caddy, add, rm)",
+        help="Manage server nodes (settings, status, stats, setup, apply, step, ping, ssh, caddy, add, rm)",
     )
     node_sub = node_p.add_subparsers(dest="node_action", help="Node action")
     node_sub.add_parser("list", aliases=["ls"], help="List all registered cattle server nodes")
+    n_settings_p = node_sub.add_parser("settings", aliases=["config"], help="View or update node settings (SSH port, user, retention...)")
+    _add_node_settings_args(n_settings_p)
     n_status_p = node_sub.add_parser("status", help="Inspect node provisioning state & checksums")
     n_status_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
     n_stats_p = node_sub.add_parser("stats", help="Display host system telemetry (CPU, RAM, Disk, Uptime, Docker)")
@@ -1461,6 +2135,10 @@ Examples:
 
     if sub == "setup":
         args.node_action = "setup"
+        cmd_node_action(base_cfg, args)
+        return
+    elif sub == "settings":
+        args.node_action = "settings"
         cmd_node_action(base_cfg, args)
         return
     elif sub in ("node", "nodes", "server", "servers"):

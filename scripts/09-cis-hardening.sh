@@ -142,6 +142,7 @@ PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 AuthorizedKeysFile .ssh/authorized_keys
 PermitEmptyPasswords no
 PermitUserEnvironment no

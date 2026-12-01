@@ -1172,7 +1172,7 @@ class TestBoverPermissionAndIsolationRegression(unittest.TestCase):
         Verify that deploying a Dockerfile-based app injects --group-add {bover_gid}
         into 'docker run', ensuring container user (app_<name>) has group write to bover files.
         """
-        app_name = "horifyreg"
+        app_name = "demoappreg"
         app_dir = self.apps_dir / app_name
         app_dir.mkdir(parents=True, exist_ok=True)
         data_dir = app_dir / "data"
@@ -1180,7 +1180,7 @@ class TestBoverPermissionAndIsolationRegression(unittest.TestCase):
         (app_dir / "Dockerfile").write_text("FROM alpine\n")
         (app_dir / "app.json").write_text(json.dumps({
             "name": app_name,
-            "domain": "horifyreg.test",
+            "domain": "demoappreg.test",
             "port": 8000,
             "type": "dockerfile",
             "volumes": [f"{data_dir}:/app/data"]
@@ -1330,7 +1330,7 @@ services:
         data_dir.mkdir(parents=True, exist_ok=True)
 
         # Create simulated WAL database and companions
-        db_file = data_dir / "worktime.db"
+        db_file = data_dir / "appdata.db"
         conn = sqlite3.connect(str(db_file))
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("CREATE TABLE records (id INT, note TEXT);")
@@ -1338,8 +1338,8 @@ services:
         conn.commit()
         conn.close()
 
-        (data_dir / "worktime.db-wal").write_bytes(b"wal data")
-        (data_dir / "worktime.db-shm").write_bytes(b"shm data")
+        (data_dir / "appdata.db-wal").write_bytes(b"wal data")
+        (data_dir / "appdata.db-shm").write_bytes(b"shm data")
 
         (app_dir / "app.json").write_text(json.dumps({
             "name": app_name,
@@ -1549,6 +1549,163 @@ services:
             msg = mock_tg.call_args[0][0]
             self.assertIn("ACTUALIZACIÓN DE SEGURIDAD DEL SERVIDOR", msg)
             self.assertIn("04:00 UTC", msg)
+
+    def test_system_notify_upgrades_parses_latest_run_and_deduplicates(self):
+        """Test parsing real Debian unattended-upgrades logs, ignoring old runs and deduplicating."""
+        sample_log = "\n".join([
+            "2026-11-23 06:44:59,623 INFO Starting unattended upgrades script",
+            "2026-11-23 06:45:12,408 INFO Packages that will be upgraded: openssl linux-image-amd64 sudo",
+            "2026-11-23 06:46:35,601 INFO All upgrades installed",
+            "2026-11-23 06:46:39,042 INFO Packages that were successfully auto-removed: linux-image-6.12.115+deb13.1-amd64",
+            "2026-11-23 06:46:39,413 WARNING Found /var/run/reboot-required, rebooting",
+            '2026-11-23 06:46:39,425 WARNING Shutdown msg: b"Reboot scheduled for Tue 2026-11-24 04:00:00 CET, use \'shutdown -c\' to cancel."',
+        ])
+        parsed = bover_mod._parse_latest_unattended_upgrade_run(sample_log)
+        self.assertEqual(parsed["run_ts"], "2026-11-23 06:44:59")
+        self.assertEqual(parsed["upgraded_pkgs"], ["openssl", "linux-image-amd64", "sudo"])
+        self.assertEqual(parsed["removed_pkgs"], ["linux-image-6.12.115+deb13.1-amd64"])
+        self.assertTrue(parsed["reboot_triggered"])
+        self.assertEqual(parsed["reboot_scheduled"], "Tue 2026-11-24 04:00:00 CET")
+
+        # If a newer run had zero packages, latest run must NOT report previous day's packages
+        noop_log = sample_log + "\n" + "\n".join([
+            "2026-11-24 06:50:18,071 INFO Starting unattended upgrades script",
+            "2026-11-24 06:50:19,190 INFO No packages found that can be upgraded unattended and no pending auto-removals",
+        ])
+        parsed_noop = bover_mod._parse_latest_unattended_upgrade_run(noop_log)
+        self.assertEqual(parsed_noop["upgraded_pkgs"], [])
+        self.assertFalse(parsed_noop["reboot_triggered"])
+
+        # Verify deduplication via .system_notify_state.json
+        fake_apps = Path(self.test_dir.name) / "apps_upgrade_state"
+        fake_apps.mkdir(parents=True, exist_ok=True)
+        real_exists = Path.exists
+        real_read_text = Path.read_text
+
+        def fake_exists(p):
+            s = str(p)
+            if s == "/var/run/reboot-required":
+                return True
+            if s == "/var/run/reboot-required.pkgs":
+                return True
+            if s == "/var/log/unattended-upgrades/unattended-upgrades.log":
+                return True
+            return real_exists(p)
+
+        def fake_read_text(p, *a, **kw):
+            s = str(p)
+            if s == "/var/run/reboot-required.pkgs":
+                return "linux-image-amd64\n"
+            if s == "/var/log/unattended-upgrades/unattended-upgrades.log":
+                return sample_log
+            return real_read_text(p, *a, **kw)
+
+        with patch.object(bover_mod, "APPS_DIR", fake_apps), \
+             patch.object(bover_mod, "run_cmd", return_value="node-1"), \
+             patch("pathlib.Path.exists", fake_exists), \
+             patch("pathlib.Path.read_text", fake_read_text), \
+             patch.object(bover_mod, "send_telegram") as mock_tg:
+            bover_mod.cmd_system_notify_upgrades()
+            self.assertEqual(mock_tg.call_count, 1)
+            msg = mock_tg.call_args[0][0]
+            self.assertIn("openssl, linux-image-amd64, sudo", msg)
+            self.assertIn("Tue 2026-11-24 04:00:00 CET", msg)
+
+            # Second call for same run must be deduplicated
+            bover_mod.cmd_system_notify_upgrades()
+            self.assertEqual(mock_tg.call_count, 1)
+
+            # Force flag overrides deduplication
+            bover_mod.cmd_system_notify_upgrades(force=True)
+            self.assertEqual(mock_tg.call_count, 2)
+
+    def test_system_notify_boot_and_deduplication(self):
+        """Test boot/reboot Telegram notification with real Caddy/app health shapes and boot_id deduplication."""
+        fake_apps = Path(self.test_dir.name) / "apps_boot_state"
+        fake_apps.mkdir(parents=True, exist_ok=True)
+        app1_cfg = fake_apps / "demo-web" / "app.json"
+        app2_cfg = fake_apps / "demo-api" / "app.json"
+        app1_cfg.parent.mkdir(parents=True, exist_ok=True)
+        app2_cfg.parent.mkdir(parents=True, exist_ok=True)
+        app1_cfg.write_text(json.dumps({"name": "demo-web"}))
+        app2_cfg.write_text(json.dumps({"name": "demo-api"}))
+
+        real_exists = Path.exists
+        real_read_text = Path.read_text
+
+        def fake_exists(p):
+            if str(p) in ("/proc/sys/kernel/random/boot_id", "/etc/os-release"):
+                return True
+            return real_exists(p)
+
+        def fake_read_text(p, *a, **kw):
+            if str(p) == "/proc/sys/kernel/random/boot_id":
+                return "boot-uuid-12345\n"
+            if str(p) == "/etc/os-release":
+                return 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n'
+            return real_read_text(p, *a, **kw)
+
+        def fake_run_cmd(cmd, **kwargs):
+            if cmd == "hostname":
+                return "node-1"
+            if cmd == "uname -r":
+                return "6.12.118+deb13-amd64"
+            if cmd == "uptime -s":
+                return "2026-12-01 04:00:15"
+            return ""
+
+        with patch.object(bover_mod, "APPS_DIR", fake_apps), \
+             patch.object(bover_mod, "run_cmd", side_effect=fake_run_cmd), \
+             patch.object(bover_mod, "refresh_docker_cache"), \
+             patch.object(bover_mod, "_detect_recent_unattended_reboot", return_value=(True, ["linux-image-amd64", "libc6"])), \
+             patch.object(bover_mod, "probe_caddy_health", return_value={"alive": True, "responding": True, "container_state": "Up 1 minute"}), \
+             patch.object(bover_mod, "get_all_app_configs", return_value=[app1_cfg, app2_cfg]), \
+             patch.object(bover_mod, "load_app_state", side_effect=[{"active_slot": "blue"}, {"active_slot": "green"}]), \
+             patch.object(bover_mod, "_inspect_container_fast", return_value={"state": "running", "status_str": "Up 1 minute", "health": "", "ip": "172.18.0.2"}), \
+             patch("pathlib.Path.exists", fake_exists), \
+             patch("pathlib.Path.read_text", fake_read_text), \
+             patch.object(bover_mod, "send_telegram") as mock_tg:
+            bover_mod.cmd_system_notify_boot()
+            self.assertEqual(mock_tg.call_count, 1)
+            msg = mock_tg.call_args[0][0]
+            self.assertIn("SERVIDOR REINICIADO Y OPERATIVO", msg)
+            self.assertIn("node-1", msg)
+            self.assertIn("🟢 Online", msg)
+            self.assertIn("2/2", msg)
+            self.assertIn("6.12.118+deb13-amd64", msg)
+            self.assertIn("unattended-upgrades", msg)
+            self.assertIn("linux-image-amd64, libc6", msg)
+
+            # Same boot_id must not re-send
+            bover_mod.cmd_system_notify_boot()
+            self.assertEqual(mock_tg.call_count, 1)
+
+            # Force re-sends
+            bover_mod.cmd_system_notify_boot(force=True)
+            self.assertEqual(mock_tg.call_count, 2)
+
+    def test_install_systemd_units_includes_upgrade_and_boot_hooks(self):
+        """Verify systemd installation hooks apt-daily-upgrade OnSuccess and boot notifier."""
+        calls = []
+
+        def track_write(path_obj, content):
+            calls.append((str(path_obj), content))
+
+        with patch("pathlib.Path.write_text", track_write), \
+             patch.object(bover_mod, "run_cmd") as mock_run:
+            bover_mod.install_systemd_units()
+
+        units = {p: c for p, c in calls}
+        self.assertIn("/etc/systemd/system/bover-upgrades-notify.service", units)
+        self.assertIn("ExecStart=/usr/local/bin/bover system notify-upgrades", units["/etc/systemd/system/bover-upgrades-notify.service"])
+        self.assertIn("/etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf", units)
+        self.assertIn("OnSuccess=bover-upgrades-notify.service", units["/etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf"])
+        self.assertIn("/etc/systemd/system/bover-boot-notify.service", units)
+        self.assertIn("ExecStart=/usr/local/bin/bover system notify-boot --wait 10", units["/etc/systemd/system/bover-boot-notify.service"])
+
+        ran_cmds = [c[0][0] for c in mock_run.call_args_list]
+        self.assertTrue(any("usermod -aG adm bover" in c for c in ran_cmds))
+        self.assertTrue(any("systemctl enable bover-boot-notify.service" in c for c in ran_cmds))
 
 
 if __name__ == "__main__":

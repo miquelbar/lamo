@@ -35,6 +35,7 @@ import signal
 import http.client
 import tempfile
 import tarfile
+import gzip
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from pathlib import Path
@@ -588,6 +589,58 @@ WantedBy=timers.target
     Path("/etc/systemd/system/bover-audit.service").write_text(audit_service)
     Path("/etc/systemd/system/bover-audit.timer").write_text(audit_timer)
 
+    # 8. Unattended security upgrades post-run Telegram notifier
+    upgrades_notify_service = """[Unit]
+Description=Bover System Security Upgrades Telegram Notifier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bover
+Group=bover
+WorkingDirectory=/opt/apps
+ExecStart=/usr/local/bin/bover system notify-upgrades
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/apps /tmp
+"""
+    Path("/etc/systemd/system/bover-upgrades-notify.service").write_text(upgrades_notify_service)
+
+    # Hook into apt-daily-upgrade.service via systemd OnSuccess drop-in
+    run_cmd("mkdir -p /etc/systemd/system/apt-daily-upgrade.service.d")
+    apt_upgrade_dropin = """[Unit]
+OnSuccess=bover-upgrades-notify.service
+"""
+    Path("/etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf").write_text(apt_upgrade_dropin)
+
+    # 9. Server reboot / boot completion Telegram notifier
+    boot_notify_service = """[Unit]
+Description=Bover Node Boot & Reboot Telegram Notifier
+After=network-online.target docker.service podman.service bover-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=bover
+Group=bover
+WorkingDirectory=/opt/apps
+ExecStart=/usr/local/bin/bover system notify-boot --wait 10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/apps /var/run/docker.sock /tmp
+
+[Install]
+WantedBy=multi-user.target
+"""
+    Path("/etc/systemd/system/bover-boot-notify.service").write_text(boot_notify_service)
+
+    # Ensure 'bover' user has read-only 'adm' group access to /var/log/unattended-upgrades
+    run_cmd("usermod -aG adm bover 2>/dev/null || true")
+
     # Clean up obsolete legacy units if present
     legacy_units = [
         "pages-gateway.service", "lamo-gateway.service",
@@ -614,7 +667,8 @@ WantedBy=timers.target
     run_cmd("systemctl enable --now bover-backup.timer 2>/dev/null || true")
     run_cmd("systemctl enable --now bover-cron.timer 2>/dev/null || true")
     run_cmd("systemctl enable --now bover-audit.timer 2>/dev/null || true")
-    print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer.")
+    run_cmd("systemctl enable bover-boot-notify.service 2>/dev/null || true")
+    print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer, bover-upgrades-notify.service, bover-boot-notify.service.")
 
 
 def enable_app_systemd(name):
@@ -6939,11 +6993,134 @@ def cmd_audit(app_name: Optional[str] = None, notify: bool = False):
         notify_audit_summary(results)
 
 
-def cmd_system_notify_upgrades():
+def _load_system_notify_state() -> Dict[str, Any]:
+    """Load persisted deduplication state for node-level system notifications."""
+    state_file = APPS_DIR / ".system_notify_state.json"
+    if not state_file.exists():
+        return {}
+    try:
+        data = json.loads(state_file.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_system_notify_state(state: Dict[str, Any]) -> None:
+    """Persist deduplication state for node-level system notifications."""
+    try:
+        if not APPS_DIR.exists():
+            return
+        state_file = APPS_DIR / ".system_notify_state.json"
+        state_file.write_text(json.dumps(state, indent=2))
+    except Exception:
+        pass
+
+
+def _parse_latest_unattended_upgrade_run(log_text: str) -> Dict[str, Any]:
+    """Parse the most recent run block from unattended-upgrades.log."""
+    lines = log_text.splitlines()
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if "Starting unattended upgrades script" in line:
+            start_idx = idx
+    run_lines = lines[start_idx:]
+
+    run_ts = ""
+    upgraded_pkgs: List[str] = []
+    removed_pkgs: List[str] = []
+    reboot_triggered = False
+    reboot_scheduled = ""
+
+    ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
+    for line in run_lines:
+        if not run_ts:
+            m_ts = ts_re.match(line.strip())
+            if m_ts:
+                run_ts = m_ts.group(1)
+        if "Packages that will be upgraded:" in line:
+            part = line.split("Packages that will be upgraded:", 1)[1].strip()
+            if part:
+                upgraded_pkgs.extend(p for p in part.split() if p)
+        elif "Packages that were successfully auto-removed:" in line:
+            part = line.split("Packages that were successfully auto-removed:", 1)[1].strip()
+            if part:
+                removed_pkgs.extend(p for p in part.split() if p)
+        elif "Found /var/run/reboot-required" in line:
+            reboot_triggered = True
+        elif "Shutdown msg:" in line:
+            raw_msg = line.split("Shutdown msg:", 1)[1].strip()
+            raw_msg = re.sub(r'^b[\'"](.*)[\'"]$', r"\1", raw_msg)
+            m_sched = re.search(r"Reboot scheduled for\s+([^,]+)", raw_msg)
+            reboot_scheduled = m_sched.group(1).strip() if m_sched else raw_msg
+
+    # Deduplicate while preserving order
+    upgraded_pkgs = list(dict.fromkeys(upgraded_pkgs))
+    removed_pkgs = list(dict.fromkeys(removed_pkgs))
+    return {
+        "run_ts": run_ts,
+        "upgraded_pkgs": upgraded_pkgs,
+        "removed_pkgs": removed_pkgs,
+        "reboot_triggered": reboot_triggered,
+        "reboot_scheduled": reboot_scheduled,
+    }
+
+
+def _detect_recent_unattended_reboot(max_age_hours: int = 36) -> Tuple[bool, List[str]]:
+    """Check unattended-upgrades logs (current and .1.gz) for a recent security reboot."""
+    log_dir = Path("/var/log/unattended-upgrades")
+    candidates = [
+        log_dir / "unattended-upgrades.log",
+        log_dir / "unattended-upgrades.log.1",
+        log_dir / "unattended-upgrades.log.1.gz",
+    ]
+    now_dt = datetime.now()
+    ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
+
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            if path.suffix == ".gz":
+                with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            else:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+
+        # Inspect each run block from newest to oldest
+        blocks: List[List[str]] = []
+        current: List[str] = []
+        for line in text.splitlines():
+            if "Starting unattended upgrades script" in line and current:
+                blocks.append(current)
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            blocks.append(current)
+
+        for block in reversed(blocks):
+            parsed = _parse_latest_unattended_upgrade_run("\n".join(block))
+            if not parsed["reboot_triggered"]:
+                continue
+            if parsed["run_ts"]:
+                try:
+                    run_dt = datetime.strptime(parsed["run_ts"], "%Y-%m-%d %H:%M:%S")
+                    if (now_dt - run_dt) <= timedelta(hours=max_age_hours):
+                        return True, parsed["upgraded_pkgs"]
+                except Exception:
+                    return True, parsed["upgraded_pkgs"]
+            else:
+                return True, parsed["upgraded_pkgs"]
+    return False, []
+
+
+def cmd_system_notify_upgrades(force: bool = False):
     """
-    Invoked by unattended-upgrades Post-Invoke hook.
-    Detects if security packages were applied or if reboot is required,
-    and sends a Telegram notification.
+    Invoked after apt-daily-upgrade.service completes (via bover-upgrades-notify.service).
+    Parses the latest unattended-upgrades run and /var/run/reboot-required,
+    deduplicates per run, and dispatches a detailed Telegram notification.
     """
     hostname = run_cmd("hostname", capture=True) or "server"
     reboot_required = Path("/var/run/reboot-required").exists()
@@ -6956,35 +7133,190 @@ def cmd_system_notify_upgrades():
             pass
 
     log_file = Path("/var/log/unattended-upgrades/unattended-upgrades.log")
-    recent_pkgs = []
+    parsed_run = {
+        "run_ts": "",
+        "upgraded_pkgs": [],
+        "removed_pkgs": [],
+        "reboot_triggered": False,
+        "reboot_scheduled": "",
+    }
     if log_file.exists():
         try:
-            lines = log_file.read_text().splitlines()[-30:]
-            for l in lines:
-                if "Packages that will be upgraded:" in l or "Installing " in l:
-                    recent_pkgs.append(l.strip())
+            parsed_run = _parse_latest_unattended_upgrade_run(log_file.read_text())
         except Exception:
             pass
 
-    # Only send notification if a reboot is required or packages were installed/upgraded
-    if not reboot_required and not recent_pkgs:
+    upgraded_pkgs = parsed_run["upgraded_pkgs"]
+    removed_pkgs = parsed_run["removed_pkgs"]
+
+    # Only send notification if a reboot is required or packages were upgraded in the latest run
+    if not reboot_required and not upgraded_pkgs:
         return
 
-    reboot_str = "⚠️ <b>Reinicio requerido:</b> Programado automáticamente a las <b>04:00 UTC</b>." if reboot_required else "🟢 <b>Reinicio:</b> No requerido."
+    dedup_key = f"{parsed_run['run_ts']}|{'1' if reboot_required else '0'}|{','.join(upgraded_pkgs)}|{','.join(reboot_pkgs)}"
+    state = _load_system_notify_state()
+    if not force and state.get("last_upgrade_key") == dedup_key:
+        return
+
+    if reboot_required:
+        if parsed_run["reboot_scheduled"]:
+            reboot_str = (
+                f"⚠️ <b>Reinicio requerido:</b> Programado automáticamente para "
+                f"<code>{html.escape(parsed_run['reboot_scheduled'])}</code> (ventana <b>04:00 UTC</b>)."
+            )
+        else:
+            reboot_str = "⚠️ <b>Reinicio requerido:</b> Programado automáticamente a las <b>04:00 UTC</b>."
+    else:
+        reboot_str = "🟢 <b>Reinicio:</b> No requerido."
 
     lines = [
         "🔄 <b>ES BOVER · ACTUALIZACIÓN DE SEGURIDAD DEL SERVIDOR</b>",
         "<i>Parches de seguridad aplicados automáticamente</i>\n",
-        f"🖥️  <b>Nodo:</b> <code>{hostname}</code>",
-        "📦 <b>Estado:</b> Repositorios del sistema actualizados (Debian & Docker CE)",
-        reboot_str,
+        f"🖥️  <b>Nodo:</b> <code>{html.escape(hostname)}</code>",
+        "📦 <b>Estado:</b> Repositorios del sistema actualizados (Debian &amp; Docker CE)",
     ]
+    if upgraded_pkgs:
+        shown = ", ".join(upgraded_pkgs[:12])
+        extra = f" (+{len(upgraded_pkgs) - 12} más)" if len(upgraded_pkgs) > 12 else ""
+        lines.append(f"⬆️ <b>Paquetes actualizados ({len(upgraded_pkgs)}):</b>\n<code>{html.escape(shown + extra)}</code>")
+    if removed_pkgs:
+        lines.append(f"🧹 <b>Auto-eliminados ({len(removed_pkgs)}):</b> <code>{html.escape(', '.join(removed_pkgs[:6]))}</code>")
+    lines.append(reboot_str)
+
     if reboot_pkgs:
-        lines.append(f"\n<b>Paquetes que requieren reinicio:</b>\n<code>{', '.join(reboot_pkgs[:8])}</code>")
+        lines.append(f"\n<b>Paquetes que requieren reinicio:</b>\n<code>{html.escape(', '.join(reboot_pkgs[:8]))}</code>")
 
     lines.append("\n<i>Es Bover Guardian :: System Auto-Upgrade</i>")
     send_telegram("\n".join(lines))
+
+    state["last_upgrade_key"] = dedup_key
+    state["last_upgrade_notified_at"] = datetime.now(timezone.utc).isoformat()
+    _save_system_notify_state(state)
     print(f"✓ Security upgrade notification sent for node '{hostname}'.")
+
+
+def cmd_system_notify_boot(wait_seconds: int = 0, force: bool = False):
+    """
+    Invoked on server boot by bover-boot-notify.service.
+    Sends a Telegram notification confirming the server rebooted and reporting
+    kernel version, probable reboot cause, Caddy gateway, and active apps status.
+    """
+    if wait_seconds and wait_seconds > 0:
+        time.sleep(wait_seconds)
+
+    boot_id = ""
+    boot_id_file = Path("/proc/sys/kernel/random/boot_id")
+    if boot_id_file.exists():
+        try:
+            boot_id = boot_id_file.read_text().strip()
+        except Exception:
+            pass
+
+    state = _load_system_notify_state()
+    if not force and boot_id and state.get("last_boot_id") == boot_id:
+        return
+
+    hostname = run_cmd("hostname", capture=True) or "server"
+    kernel = run_cmd("uname -r", capture=True) or platform.release() or "unknown"
+    boot_time = run_cmd("uptime -s", capture=True) or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    os_name = "Linux"
+    os_release = Path("/etc/os-release")
+    if os_release.exists():
+        try:
+            for line in os_release.read_text().splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+        except Exception:
+            pass
+
+    was_sec_upgrade, sec_pkgs = _detect_recent_unattended_reboot()
+    if was_sec_upgrade:
+        reason_str = "Actualización automática de seguridad (unattended-upgrades)"
+    else:
+        reason_str = "Reinicio del sistema / arranque del nodo"
+
+    # Refresh live Docker snapshot so post-boot container state is never stale
+    try:
+        refresh_docker_cache()
+    except Exception:
+        pass
+
+    # Probe Caddy gateway & active apps recovery
+    gw_online = False
+    gw_status = "⚪ Desconocido"
+    try:
+        gw = probe_caddy_health()
+        if gw.get("alive") or gw.get("status") == "running":
+            gw_online = True
+            gw_status = "🟢 Online" if gw.get("responding", True) else "🟡 Iniciando (Admin API)"
+        else:
+            gw_status = f"🔴 {gw.get('container_state') or gw.get('status') or 'offline'}"
+    except Exception:
+        pass
+
+    apps_total = 0
+    apps_running = 0
+    try:
+        for cfg_path in get_all_app_configs():
+            try:
+                app_cfg = json.loads(cfg_path.read_text())
+                app_name = app_cfg.get("name")
+                if not app_name:
+                    continue
+                apps_total += 1
+                app_state = load_app_state(app_name)
+                slot = app_state.get("active_slot") or "blue"
+                cname = f"{app_name}-{slot}"
+                info = _inspect_container_fast(cname)
+                is_running = bool(info and (info.get("state") == "running" or info.get("status") == "running"))
+                if not is_running:
+                    state_out = run_cmd(
+                        f"docker inspect --format '{{{{.State.Status}}}}' {shlex.quote(cname)} 2>/dev/null || true",
+                        capture=True,
+                        check=False,
+                    )
+                    is_running = (state_out.strip() == "running")
+                if is_running:
+                    apps_running += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    all_ok = gw_online and (apps_running == apps_total)
+    header_emoji = "🟢" if all_ok else "⚠️"
+    header_title = (
+        "ES BOVER · SERVIDOR REINICIADO Y OPERATIVO"
+        if all_ok
+        else "ES BOVER · SERVIDOR REINICIADO (REVISAR SERVICIOS)"
+    )
+    apps_emoji = "🟢" if apps_running == apps_total else "⚠️"
+    lines = [
+        f"{header_emoji} <b>{header_title}</b>",
+        "<i>El nodo ha completado el arranque correctamente</i>\n" if all_ok else "<i>El nodo ha arrancado, pero algún servicio aún no está activo</i>\n",
+        f"🖥️  <b>Nodo:</b> <code>{html.escape(hostname)}</code>",
+        f"🐧 <b>Sistema:</b> <code>{html.escape(os_name)}</code>",
+        f"🧬 <b>Kernel:</b> <code>{html.escape(kernel)}</code>",
+        f"🔁 <b>Motivo:</b> {reason_str}",
+        f"⏱️ <b>Arranque:</b> <code>{html.escape(boot_time)}</code>",
+        f"🌐 <b>Gateway Caddy:</b> {gw_status}",
+        f"{apps_emoji} <b>Apps activas:</b> <code>{apps_running}/{apps_total}</code> operativas",
+    ]
+    if was_sec_upgrade and sec_pkgs:
+        shown = ", ".join(sec_pkgs[:8])
+        extra = f" (+{len(sec_pkgs) - 8} más)" if len(sec_pkgs) > 8 else ""
+        lines.append(f"\n📦 <b>Parches aplicados antes del reinicio:</b>\n<code>{html.escape(shown + extra)}</code>")
+
+    lines.append("\n<i>Es Bover Guardian :: Boot Watchdog</i>")
+    send_telegram("\n".join(lines))
+
+    if boot_id:
+        state["last_boot_id"] = boot_id
+    state["last_boot_notified_at"] = datetime.now(timezone.utc).isoformat()
+    _save_system_notify_state(state)
+    print(f"✓ Boot notification sent for node '{hostname}'.")
 
 
 # ==============================================================================
@@ -7169,7 +7501,11 @@ def main():
     # system
     sys_p = subparsers.add_parser("system", help="System maintenance, upgrade alerts and security hooks")
     sys_sub = sys_p.add_subparsers(dest="system_action", help="System action")
-    sys_sub.add_parser("notify-upgrades", help="Check for completed system security upgrades and dispatch Telegram notification")
+    sys_upg_p = sys_sub.add_parser("notify-upgrades", help="Check for completed system security upgrades and dispatch Telegram notification")
+    sys_upg_p.add_argument("--force", action="store_true", help="Send notification even if already reported for this run")
+    sys_boot_p = sys_sub.add_parser("notify-boot", help="Send Telegram notification after server boot/reboot")
+    sys_boot_p.add_argument("--wait", type=int, default=0, help="Seconds to wait before probing services and notifying")
+    sys_boot_p.add_argument("--force", action="store_true", help="Send notification even if already reported for this boot")
 
     # utility commands
     subparsers.add_parser("sample", help="Internal: record point-in-time container metrics to SQLite")
@@ -7410,8 +7746,11 @@ def main():
     elif args.command == "audit":
         cmd_audit(getattr(args, "app", None), notify=getattr(args, "notify", False))
     elif args.command == "system":
-        if getattr(args, "system_action", None) == "notify-upgrades":
-            cmd_system_notify_upgrades()
+        sys_act = getattr(args, "system_action", None)
+        if sys_act == "notify-upgrades":
+            cmd_system_notify_upgrades(force=getattr(args, "force", False))
+        elif sys_act == "notify-boot":
+            cmd_system_notify_boot(wait_seconds=getattr(args, "wait", 0), force=getattr(args, "force", False))
         else:
             sys_p.print_help()
 

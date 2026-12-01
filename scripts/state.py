@@ -10,6 +10,7 @@ import os
 import re
 import json
 import time
+import shlex
 import hashlib
 import argparse
 import subprocess
@@ -57,7 +58,7 @@ def load_config():
     # Environment variables override config.env (allows lamo to target any cattle node dynamically)
     env_keys = [
         "SERVER_IP", "BOOTSTRAP_USER", "BOOTSTRAP_PORT", "ADMIN_USER",
-        "SSH_PORT", "SERVER_HOSTNAME", "SWAP_SIZE_GB", "NODE_NAME",
+        "SSH_PORT", "SSH_KEY", "SERVER_HOSTNAME", "SWAP_SIZE_GB", "NODE_NAME",
         "USER_AUDIT_RETENTION_DAYS", "JOURNALD_MAX_USE_MB",
         "DOCKER_LOG_MAX_SIZE", "DOCKER_LOG_MAX_FILES",
         "CONTAINER_RUNTIME",
@@ -161,6 +162,14 @@ ALL_STEPS = [
         "bootstrap": False,
         "depends_on": ["step-docker", "step-app-user"],
     },
+    {
+        "id": "step-crowdsec",
+        "name": "CrowdSec IPS Engine & nftables Firewall Bouncer",
+        "script": "12-setup-crowdsec.sh",
+        "args": ["SSH_PORT"],
+        "bootstrap": False,
+        "depends_on": ["step-system", "step-gateway"],
+    },
 ]
 
 
@@ -184,9 +193,24 @@ def calculate_local_hash(step):
     return hasher.hexdigest()[:12]
 
 
+def _ssh_identity_opts(cfg):
+    """Build optional -i flag string when SSH_KEY points to an existing local private key."""
+    key_spec = cfg.get("SSH_KEY")
+    if not key_spec:
+        return ""
+    expanded = os.path.expandvars(os.path.expanduser(str(key_spec).strip()))
+    p = Path(expanded)
+    if p.suffix == ".pub":
+        p = p.with_suffix("")
+    if p.exists():
+        return f"-i {shlex.quote(str(p))} -o IdentitiesOnly=yes "
+    return ""
+
+
 def ssh_run(cmd, cfg, bootstrap=False, capture=True, input_str=None):
     """Execute command over SSH with connection multiplexing and automatic bootstrap/hardened fallback."""
     Path(SSH_MUX_DIR).mkdir(parents=True, exist_ok=True)
+    id_opts = _ssh_identity_opts(cfg)
     mux_opts = (
         f"-o ControlMaster=auto -o ControlPath={SSH_MUX_DIR}/%C -o ControlPersist=10m "
         f"-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
@@ -203,7 +227,7 @@ def ssh_run(cmd, cfg, bootstrap=False, capture=True, input_str=None):
 
     res = None
     for target_user, target_port, _is_boot in ports_to_try:
-        ssh_cmd = f"ssh {mux_opts} -p {target_port} {target_user}@{cfg['SERVER_IP']} {cmd_arg}"
+        ssh_cmd = f"ssh {mux_opts} {id_opts}-p {target_port} {target_user}@{cfg['SERVER_IP']} {cmd_arg}"
         res = subprocess.run(
             ssh_cmd,
             shell=True,
@@ -223,6 +247,7 @@ def ssh_run(cmd, cfg, bootstrap=False, capture=True, input_str=None):
 def scp_upload(local_path, remote_path, cfg, bootstrap=False):
     """Upload file via SCP with automatic fallback between hardened and bootstrap credentials."""
     Path(SSH_MUX_DIR).mkdir(parents=True, exist_ok=True)
+    id_opts = _ssh_identity_opts(cfg)
     mux_opts = (
         f"-o ControlMaster=auto -o ControlPath={SSH_MUX_DIR}/%C -o ControlPersist=10m "
         f"-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
@@ -236,7 +261,7 @@ def scp_upload(local_path, remote_path, cfg, bootstrap=False):
             ports_to_try.append(boot_pair)
 
     for target_user, target_port, _is_boot in ports_to_try:
-        scp_cmd = f"scp {mux_opts} -P {target_port} {is_dir} {local_path} {target_user}@{cfg['SERVER_IP']}:{remote_path}"
+        scp_cmd = f"scp {mux_opts} {id_opts}-P {target_port} {is_dir} {local_path} {target_user}@{cfg['SERVER_IP']}:{remote_path}"
         res = subprocess.run(scp_cmd, shell=True)
         if res.returncode == 0:
             return True
@@ -311,6 +336,10 @@ if 'step-gateway' not in data and (os.path.exists('/usr/local/bin/bover') and os
     data['step-gateway'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
     changed = True
 
+if 'step-crowdsec' not in data and run('systemctl is-active crowdsec') == 'active' and run('systemctl is-active crowdsec-firewall-bouncer') == 'active':
+    data['step-crowdsec'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+    changed = True
+
 if changed:
     try:
         with open(state_file, 'w') as f:
@@ -330,9 +359,10 @@ print(json.dumps(data))
         return {}
 
 
-def update_remote_state(step_id, script_hash, cfg):
-    """Record completed step and hash into /etc/node-state.json on server."""
+def update_remote_state(step_id, script_hash, cfg, step_args=None):
+    """Record completed step, hash, and effective args into /etc/node-state.json on server."""
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    args_json = json.dumps(step_args) if step_args is not None else "None"
     update_code = f"""
 import json, os
 
@@ -345,11 +375,15 @@ if os.path.exists(state_file):
     except Exception:
         pass
 
-data['{step_id}'] = {{
+record = {{
     'status': 'COMPLETED',
     'hash': '{script_hash}',
     'executed_at': '{now_str}'
 }}
+step_args = {args_json}
+if step_args is not None:
+    record['args'] = step_args
+data['{step_id}'] = record
 
 with open(state_file, 'w') as f:
     json.dump(data, f, indent=2)
@@ -357,7 +391,7 @@ with open(state_file, 'w') as f:
     ssh_run("sudo python3 -", cfg, bootstrap=False, capture=True, input_str=update_code)
 
 
-def get_step_status(step, local_hash, remote_record):
+def get_step_status(step, local_hash, remote_record, cfg=None):
     """Determine step state: COMPLETED, CHANGED, or PENDING."""
     if not remote_record or remote_record.get("status") != "COMPLETED":
         return "PENDING"
@@ -365,9 +399,14 @@ def get_step_status(step, local_hash, remote_record):
     if not remote_hash or remote_record.get("detected"):
         # Auto-detected from facts but without recorded hash -> consider completed unless forced
         return "COMPLETED (detected)"
-    if remote_hash == local_hash:
-        return "COMPLETED"
-    return "CHANGED"
+    if remote_hash != local_hash:
+        return "CHANGED"
+    if cfg is not None and isinstance(remote_record.get("args"), dict):
+        expected_args = {k: str(cfg.get(k, "")) for k in step.get("args", [])}
+        recorded_args = {k: str(v) for k, v in remote_record["args"].items()}
+        if recorded_args != expected_args:
+            return "CHANGED"
+    return "COMPLETED"
 
 
 def is_step_completed(status):
@@ -397,7 +436,7 @@ def show_status(cfg):
     for step in ALL_STEPS:
         local_hash = calculate_local_hash(step)
         record = remote_state.get(step["id"])
-        status = get_step_status(step, local_hash, record)
+        status = get_step_status(step, local_hash, record, cfg=cfg)
         remote_hash = record.get("hash", "-") if record else "-"
         executed_at = record.get("executed_at", "-") if record else "-"
         hash_disp = f"{local_hash} / {remote_hash}"
@@ -441,7 +480,7 @@ def execute_step(step, cfg, force=False, remote_state=None):
     """Run a single step if needed."""
     local_hash = calculate_local_hash(step)
     record = remote_state.get(step["id"]) if remote_state else None
-    status = get_step_status(step, local_hash, record)
+    status = get_step_status(step, local_hash, record, cfg=cfg)
 
     if not force and is_step_completed(status):
         print(f"==> [{step['id']}] Already completed and unchanged (hash: {local_hash}). Skipping.")
@@ -486,7 +525,8 @@ def execute_step(step, cfg, force=False, remote_state=None):
         return False
 
     # 4. Update state
-    update_remote_state(step["id"], local_hash, cfg)
+    step_args = {k: str(cfg.get(k, "")) for k in step.get("args", [])}
+    update_remote_state(step["id"], local_hash, cfg, step_args=step_args)
     print(f"==> [{step['id']}] Step succeeded and recorded in remote state.")
 
     # 5. Clean up temporary uploaded scripts
@@ -506,7 +546,7 @@ def run_pipeline(steps_filter, cfg, force=False):
     for step in steps_to_run:
         local_hash = calculate_local_hash(step)
         record = remote_state.get(step["id"])
-        status = get_step_status(step, local_hash, record)
+        status = get_step_status(step, local_hash, record, cfg=cfg)
 
         if not force and is_step_completed(status):
             print(f"  [✓] {step['id']:<15} (completed & unchanged, skipping)")

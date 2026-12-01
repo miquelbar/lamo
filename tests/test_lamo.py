@@ -213,6 +213,119 @@ SWAP_SIZE_GB="2"
         self.assertIn("beta.sock", path_beta)
         self.assertNotEqual(path_alpha, path_beta)
 
+    def test_validate_ssh_port(self):
+        self.assertEqual(lamo_mod.validate_ssh_port(61420), 61420)
+        self.assertEqual(lamo_mod.validate_ssh_port("61420"), 61420)
+        for bad in (0, -5, 65536, "notaport"):
+            with self.assertRaises(ValueError):
+                lamo_mod.validate_ssh_port(bad)
+
+    def test_update_config_env_var_preserves_comments(self):
+        self.config_file.write_text('# Header comment\nSERVER_IP="1.2.3.4"\nSSH_PORT="2245"\nADMIN_USER="testadmin"\n')
+        with patch.object(lamo_mod, "CONFIG_PATH", self.config_file):
+            self.assertTrue(lamo_mod.update_config_env_var("SSH_PORT", "61420"))
+            self.assertTrue(lamo_mod.update_config_env_var("NEW_KEY", "hello"))
+        text = self.config_file.read_text()
+        self.assertIn("# Header comment", text)
+        self.assertIn('SSH_PORT="61420"', text)
+        self.assertNotIn('SSH_PORT="2245"', text)
+        self.assertIn('ADMIN_USER="testadmin"', text)
+        self.assertIn('NEW_KEY="hello"', text)
+
+    def test_node_settings_local_only_updates_nodes_and_config_env(self):
+        with patch.object(lamo_mod, "CONFIG_PATH", self.config_file), \
+             patch.object(lamo_mod, "NODES_CONFIG_PATH", self.nodes_file):
+            base_cfg = lamo_mod.load_base_config()
+            lamo_mod.get_nodes_registry(base_cfg)
+
+            args = MagicMock(
+                node_action="settings",
+                target_name=None,
+                target_node=None,
+                ssh_port=61420,
+                ssh_key=None,
+                replace_keys=False,
+                host=None,
+                user=None,
+                bootstrap_user=None,
+                bootstrap_port=None,
+                runtime=None,
+                notes=None,
+                audit_retention_days=None,
+                journald_max_use_mb=None,
+                docker_log_max_size=None,
+                docker_log_max_files=None,
+                local_only=True,
+            )
+            lamo_mod.cmd_node_settings(base_cfg, args)
+
+            reg = lamo_mod.get_nodes_registry(base_cfg)
+            self.assertEqual(reg["nodes"]["node-alpha"]["port"], 61420)
+            self.assertIn('SSH_PORT="61420"', self.config_file.read_text())
+
+    def test_migrate_node_ssh_port_success_and_rollback(self):
+        cfg = {
+            "NODE_NAME": "node-alpha",
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "testadmin",
+            "SSH_PORT": "2245",
+        }
+        ok_proc = MagicMock(returncode=0, stdout="", stderr="")
+
+        # 1. Success path: old ok -> phase1 -> new ok -> phase3 -> new ok -> sync state
+        with patch.object(lamo_mod, "close_ssh_mux"), \
+             patch.object(lamo_mod, "probe_ssh_port", side_effect=[True, True, True]), \
+             patch.object(lamo_mod, "_run_remote_sudo_script", return_value=ok_proc) as mock_sudo:
+            self.assertTrue(lamo_mod.migrate_node_ssh_port(cfg, 61420))
+            # Phase 1 (dual port), Phase 3 (single port + f2b), and state sync
+            self.assertEqual(mock_sudo.call_count, 3)
+            self.assertIn("PORTS=(2245 61420)", mock_sudo.call_args_list[0][0][3])
+            self.assertIn("UPDATE_F2B=0", mock_sudo.call_args_list[0][0][3])
+            self.assertIn("PORTS=(61420)", mock_sudo.call_args_list[1][0][3])
+            self.assertIn("UPDATE_F2B=1", mock_sudo.call_args_list[1][0][3])
+
+        # 2. Rollback path: old ok -> phase1 -> new port blocked (3 retries) -> rollback to old port
+        with patch.object(lamo_mod, "close_ssh_mux"), \
+             patch.object(lamo_mod, "time") as mock_time, \
+             patch.object(lamo_mod, "probe_ssh_port", side_effect=[True, False, False, False]), \
+             patch.object(lamo_mod, "_run_remote_sudo_script", return_value=ok_proc) as mock_sudo:
+            self.assertFalse(lamo_mod.migrate_node_ssh_port(cfg, 61420))
+            self.assertEqual(mock_sudo.call_count, 2)
+            # Second call is rollback to 2245 only
+            self.assertEqual(mock_sudo.call_args_list[1][0][2], 2245)
+            self.assertIn("PORTS=(2245)", mock_sudo.call_args_list[1][0][3])
+            mock_time.sleep.assert_called()
+
+    def test_resolve_ssh_key_paths_and_migrate_ssh_key(self):
+        priv_file = self.test_path / "id_ed25519"
+        pub_file = self.test_path / "id_ed25519.pub"
+        priv_file.write_text("PRIVATE KEY CONTENT\n")
+        pub_file.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterial user@host\n")
+
+        p1, pub1 = lamo_mod.resolve_ssh_key_paths(str(priv_file))
+        p2, pub2 = lamo_mod.resolve_ssh_key_paths(str(pub_file))
+        self.assertEqual((p1, pub1), (priv_file, pub_file))
+        self.assertEqual((p2, pub2), (priv_file, pub_file))
+
+        id_opts = lamo_mod.get_ssh_identity_opts({"SSH_KEY": str(pub_file)})
+        self.assertEqual(id_opts, ["-i", str(priv_file), "-o", "IdentitiesOnly=yes"])
+        self.assertEqual(lamo_mod.get_ssh_identity_opts({}), [])
+
+        cfg = {
+            "NODE_NAME": "node-alpha",
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "testadmin",
+            "SSH_PORT": "61420",
+        }
+        ok_proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(lamo_mod, "close_ssh_mux"), \
+             patch.object(lamo_mod, "probe_ssh_port", return_value=True) as mock_probe, \
+             patch.object(lamo_mod, "_run_remote_sudo_script", return_value=ok_proc) as mock_sudo:
+            self.assertTrue(lamo_mod.migrate_node_ssh_key(cfg, str(priv_file), replace_existing=True))
+            self.assertEqual(mock_sudo.call_count, 2)  # append + exclusive replace
+            self.assertEqual(mock_probe.call_count, 2)  # verify after append + verify after replace
+            self.assertEqual(mock_probe.call_args[1]["identity_file"], str(priv_file))
+
 
 class TestLamoArgparse(unittest.TestCase):
     def test_parser_subcommands(self):
@@ -428,6 +541,27 @@ class TestLamoArgparse(unittest.TestCase):
                  patch.object(lamo_mod, "run_ssh") as mock_ssh:
                 lamo_mod.main()
                 mock_ssh.assert_called_once_with(base_cfg, expected_cmd)
+
+    def test_settings_subcommand_routing(self):
+        base_cfg = {
+            "SERVER_IP": "127.0.0.1",
+            "ADMIN_USER": "test",
+            "SSH_PORT": "2245",
+            "SERVER_HOSTNAME": "test",
+        }
+        for argv in (
+            ["lamo", "settings", "--ssh-port", "61420", "--local-only"],
+            ["lamo", "node", "settings", "--ssh-port", "61420", "--local-only"],
+            ["lamo", "node", "config", "--port", "61420", "--local-only"],
+        ):
+            with patch("sys.argv", argv), \
+                 patch.object(lamo_mod, "load_base_config", return_value=base_cfg), \
+                 patch.object(lamo_mod, "cmd_node_settings") as mock_settings:
+                lamo_mod.main()
+                mock_settings.assert_called_once()
+                passed_args = mock_settings.call_args[0][1]
+                self.assertEqual(passed_args.ssh_port, 61420)
+                self.assertTrue(passed_args.local_only)
 
 
 if __name__ == "__main__":

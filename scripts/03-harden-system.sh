@@ -56,12 +56,14 @@ APT::Periodic::Download-Upgradeable-Packages "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
 
-# Complete unattended-upgrades configuration: covers Debian security, stable updates, and Docker CE repo
+# Complete unattended-upgrades configuration: covers Debian/Ubuntu security, updates, and Docker CE repo
 cat <<'EOF' > /etc/apt/apt.conf.d/50unattended-upgrades
 Unattended-Upgrade::Origins-Pattern {
     "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
     "origin=Debian,codename=${distro_codename}-updates";
     "origin=Debian,codename=${distro_codename}";
+    "origin=Ubuntu,archive=${distro_codename}-security,label=Ubuntu";
+    "origin=Ubuntu,archive=${distro_codename}-updates,label=Ubuntu";
     "origin=Docker,label=Docker CE";
     "origin=Docker";
 };

@@ -58,28 +58,37 @@ else
     apt-get update -qq
     apt-get install -y -qq ca-certificates curl gnupg
 
-    echo "==> [04] Installing official Docker GPG key and repository..."
+    # Detect Debian/Ubuntu distro and release codename (trixie, bookworm, noble, jammy...)
+    . /etc/os-release
+    DISTRO_ID="${ID:-debian}"
+    if [[ "${DISTRO_ID}" != "ubuntu" ]]; then
+        DISTRO_ID="debian"
+    fi
+    DISTRO_CODENAME="${VERSION_CODENAME:-bookworm}"
+
+    echo "==> [04] Installing official Docker GPG key and repository (${DISTRO_ID} ${DISTRO_CODENAME})..."
     install -m 0755 -d /etc/apt/keyrings
     if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
-        curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+        curl -fsSL "https://download.docker.com/linux/${DISTRO_ID}/gpg" -o /etc/apt/keyrings/docker.asc
         chmod a+r /etc/apt/keyrings/docker.asc
     fi
 
-    # Detect Debian release codename (trixie, bookworm, etc.)
-    . /etc/os-release
-    DEBIAN_CODENAME="${VERSION_CODENAME:-bookworm}"
-
     cat <<EOF > /etc/apt/sources.list.d/docker.list
-deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${DEBIAN_CODENAME} stable
+deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${DISTRO_ID} ${DISTRO_CODENAME} stable
 EOF
 
-    # Note: If trixie repository isn't published yet in stable, fallback to bookworm automatically
+    # Note: If Debian testing/trixie repository isn't published yet, fallback to bookworm automatically
     if ! apt-get update -qq; then
-        echo "Notice: Falling back docker repository to bookworm for Debian testing/trixie compatibility..."
-        cat <<EOF > /etc/apt/sources.list.d/docker.list
+        if [[ "${DISTRO_ID}" == "debian" ]]; then
+            echo "Notice: Falling back docker repository to bookworm for Debian testing/trixie compatibility..."
+            cat <<EOF > /etc/apt/sources.list.d/docker.list
 deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable
 EOF
-        apt-get update -qq
+            apt-get update -qq
+        else
+            echo "ERROR: Failed to update Docker APT repository for ${DISTRO_ID} ${DISTRO_CODENAME}."
+            exit 1
+        fi
     fi
 
     echo "==> [04] Installing Docker packages..."

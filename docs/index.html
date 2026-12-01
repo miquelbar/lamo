@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b0e14">
+    <title>Lamo — Zero-dependency multi-server PaaS &amp; VPS hardening</title>
+    <meta name="description" content="Provision and harden Debian &amp; Ubuntu VPS nodes from your workstation, then ship containerized apps with zero-downtime Blue/Green deploys, Caddy TLS, CrowdSec IPS, and encrypted backups.">
+    <link rel="canonical" href="https://miquelbar.github.io/lamo/">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="Lamo">
+    <meta property="og:title" content="Lamo — Harden your VPS fleet, deploy with zero downtime">
+    <meta property="og:description" content="Zero-dependency local multi-server orchestrator paired with Bover, an unprivileged node worker for Blue/Green deploys, CrowdSec nftables blocking, and verified backups.">
+    <meta property="og:url" content="https://miquelbar.github.io/lamo/">
+    <meta property="og:image" content="https://miquelbar.github.io/lamo/assets/lamo-og.png">
+    <meta property="og:image:width" content="800">
+    <meta property="og:image:height" content="240">
+    <meta property="og:image:alt" content="L'Amo estate orchestrator banner for multi-server infrastructure and cattle nodes.">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="assets/lamo-icon.png" type="image/png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
+    <link rel="stylesheet" href="styles.css">
+    <script async src="https://gc.zgo.at/count.js" data-goatcounter="https://miquelbar.goatcounter.com/count"></script>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "Lamo + Bover",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "macOS & Linux workstations; Debian 12/13 & Ubuntu LTS VPS nodes",
+      "isAccessibleForFree": true,
+      "description": "Zero-dependency multi-server PaaS, CIS-aligned VPS hardening, CrowdSec IPS, and zero-downtime Blue/Green container orchestration.",
+      "url": "https://miquelbar.github.io/lamo/",
+      "codeRepository": "https://github.com/miquelbar/lamo",
+      "image": "https://miquelbar.github.io/lamo/assets/lamo-og.png"
+    }
+    </script>
+</head>
+<body>
+    <a class="skip-link" href="#main-heading">Skip to content</a>
+
+    <header class="site-header">
+        <div class="shell header-inner">
+            <a class="brand" href="./">
+                <img src="assets/lamo-icon.png" width="36" height="36" alt="">
+                <span>lamo</span>
+            </a>
+            <nav aria-label="Main">
+                <a href="#architecture">Architecture</a>
+                <a href="#security">Security</a>
+                <a href="#setup">Quick start</a>
+                <a class="button secondary" href="https://github.com/miquelbar/lamo">GitHub</a>
+            </nav>
+        </div>
+    </header>
+
+    <main id="main">
+        <section class="shell hero">
+            <div class="hero-copy">
+                <h1 id="main-heading" tabindex="-1">Harden your VPS fleet, <em>deploy with zero downtime.</em></h1>
+                <p>Lamo provisions Debian &amp; Ubuntu servers from your workstation and pairs with Bover on every node for Blue/Green container deploys, automatic Caddy TLS, CrowdSec blocking, and verified encrypted backups.</p>
+                <div class="actions">
+                    <a class="button primary" href="#setup">Quick start</a>
+                    <a class="button secondary" href="https://github.com/miquelbar/lamo">Source on GitHub</a>
+                </div>
+                <p class="support">Open source · Zero dependencies · Debian &amp; Ubuntu nodes only · Docker &amp; Podman</p>
+            </div>
+
+            <div class="terminal" aria-label="Interactive CLI preview">
+                <div class="terminal-bar">
+                    <span class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <div class="terminal-tabs" role="tablist" aria-label="CLI output examples">
+                        <button type="button" role="tab" id="tab-deploy" aria-selected="true" aria-controls="panel-deploy">Deploy</button>
+                        <button type="button" role="tab" id="tab-fleet" aria-selected="false" aria-controls="panel-fleet" tabindex="-1">Fleet</button>
+                        <button type="button" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" tabindex="-1">Settings</button>
+                        <button type="button" role="tab" id="tab-state" aria-selected="false" aria-controls="panel-state" tabindex="-1">State</button>
+                    </div>
+                </div>
+
+                <div class="terminal-body">
+                    <div id="panel-deploy" role="tabpanel" aria-labelledby="tab-deploy">
+                        <pre role="region" aria-label="Blue/Green deployment output" tabindex="0"><code><span class="t-prompt">$</span> <span class="t-cmd">./lamo app deploy myapp</span>
+<span class="t-dim">==> Active slot: blue -> Target slot: green (Deploy #14)</span>
+<span class="t-dim">==> Pulling origin/main (commit 9a4c2f1)...</span>
+<span class="t-dim">==> Building container 'myapp-green' (uid 2001, 512m)...</span>
+<span class="t-ok">✓</span> Healthcheck passed: <span class="t-accent">HTTP 200 (11.4 ms)</span>
+<span class="t-dim">==> Switching Caddy ALB route (0 ms reload)...</span>
+<span class="t-ok">✓</span> <span class="t-strong">DEPLOYMENT SUCCESSFUL: myapp (#14)</span>
+  URL:    https://myapp.example.com
+  Slot:   green (myapp-green)
+  Backup: Instant rollback via <span class="t-accent">lamo app rollback myapp</span></code></pre>
+                    </div>
+
+                    <div id="panel-fleet" role="tabpanel" aria-labelledby="tab-fleet" hidden>
+                        <pre role="region" aria-label="Multi-server node list output" tabindex="0"><code><span class="t-prompt">$</span> <span class="t-cmd">./lamo node</span>
+<span class="t-accent">ESTATE SERVERS &amp; CATTLE NODES REGISTRY :: L'Amo Fleet</span>
+<span class="t-dim">NODE         HOST:PORT          RUNTIME  STATUS  APPS</span>
+<span class="t-dim">--------------------------------------------------------</span>
+node-1 *     192.0.2.10:61420   docker   <span class="t-ok">ONLINE</span>  4 apps
+worker-2     198.51.100.25:61420 podman  <span class="t-ok">ONLINE</span>  2 apps
+<span class="t-dim">--------------------------------------------------------</span>
+<span class="t-dim">* Default active node. Target any server with -n &lt;name&gt;.</span></code></pre>
+                    </div>
+
+                    <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+                        <pre role="region" aria-label="Zero-lockout SSH port migration output" tabindex="0"><code><span class="t-prompt">$</span> <span class="t-cmd">./lamo node settings --ssh-port 61420</span>
+<span class="t-dim">==> Migrating SSH port on node-1 (192.0.2.10): 2245 -> 61420</span>
+  [1/3] Enabling dual-port SSH listening (2245 + 61420)...
+  [2/3] Verifying SSH connectivity on new port 61420...
+  <span class="t-ok">✓</span> New port 61420 verified reachable!
+  [3/3] Closing old port 2245 and syncing Fail2ban...
+<span class="t-ok">✓</span> <span class="t-strong">SSH port migrated to 61420 (auto-rollback armed).</span>
+  • Saved to: inventory/nodes.json &amp; config.env</code></pre>
+                    </div>
+
+                    <div id="panel-state" role="tabpanel" aria-labelledby="tab-state" hidden>
+                        <pre role="region" aria-label="Provisioning idempotency state table" tabindex="0"><code><span class="t-prompt">$</span> <span class="t-cmd">./lamo node status</span>
+<span class="t-dim">STEP            SCRIPT                      STATUS</span>
+<span class="t-dim">-------------------------------------------------------</span>
+step-ssh        02-harden-ssh.sh            <span class="t-ok">COMPLETED</span>
+step-system     03-harden-system.sh         <span class="t-ok">COMPLETED</span>
+step-cis        09-cis-hardening.sh         <span class="t-ok">COMPLETED</span>
+step-gateway    10-setup-gateway-and-cli.sh <span class="t-ok">COMPLETED</span>
+step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
+<span class="t-dim">-------------------------------------------------------</span>
+<span class="t-ok">✓</span> All 12 steps verified via SHA-256 &amp; config hashes.</code></pre>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="architecture" class="band">
+            <div class="shell">
+                <div class="section-intro">
+                    <h2>Two roles, zero bloat</h2>
+                    <p>Named after the traditional Mallorcan <span lang="ca">possessió</span>, the platform splits cleanly between the steward on your laptop and the unprivileged worker running on every cattle node.</p>
+                </div>
+
+                <div class="archetypes">
+                    <article class="archetype">
+                        <figure class="portrait">
+                            <img src="assets/lamo-estate.jpg" width="1200" height="669" alt="Traditional Mallorcan estate overseer sowing a terraced field beneath the Serra de Tramuntana mountains." loading="lazy" decoding="async">
+                        </figure>
+                        <div class="archetype-body">
+                            <h3 class="role-lamo">L'Amo <code>./lamo</code></h3>
+                            <p>The local multi-server orchestrator running on macOS or Linux. Keeps your fleet registry in <code>nodes.json</code>, reuses multiplexed SSH sockets, and tracks SHA-256 provisioning state across every VPS.</p>
+                            <ul>
+                                <li>Zero external dependencies — pure Python 3.11+ standard library</li>
+                                <li>Idempotent 12-step provisioning pipeline with config drift tracking</li>
+                                <li>Safe live SSH port and key migration (Ed25519, RSA, or ECDSA)</li>
+                            </ul>
+                        </div>
+                    </article>
+
+                    <article class="archetype">
+                        <figure class="portrait">
+                            <img src="assets/bover-cattle.jpg" width="1200" height="805" alt="Traditional Mallorcan oxen driver standing between two yoked draft oxen on a stone-walled mountain path." loading="lazy" decoding="async">
+                        </figure>
+                        <div class="archetype-body">
+                            <h3 class="role-bover">Es Bover <code>/usr/local/bin/bover</code></h3>
+                            <p>The isolated, unprivileged system worker installed on each node. Handles the heavy lifting locally: builds containers, probes health, switches Caddy routes in 0 ms, and ships encrypted backups.</p>
+                            <ul>
+                                <li>Sandboxed systemd units running as unprivileged <code>bover:bover</code></li>
+                                <li>Blue/Green slots with automatic rollback and version pruning</li>
+                                <li>Per-project cron runner, SQLite telemetry, and Telegram alerts</li>
+                            </ul>
+                        </div>
+                    </article>
+                </div>
+            </div>
+        </section>
+
+        <section id="security" class="shell security-section">
+            <div class="section-intro">
+                <h2>Hardened from the first boot</h2>
+                <p>Security controls are applied reproducibly during onboarding and kept lightweight with systemd resource limits so your applications always keep CPU and memory priority.</p>
+            </div>
+
+            <dl class="details">
+                <div>
+                    <dt>Zero-lockout SSH controls</dt>
+                    <dd>Public-key-only authentication with Post-Quantum KEX, custom high-range ports, and 3-phase dual-port migration with automatic rollback if a firewall blocks the new port.</dd>
+                </div>
+                <div>
+                    <dt>CrowdSec IPS &amp; Fail2ban</dt>
+                    <dd>Blocks SSH brute-force and Caddy HTTP scanners in kernel <code>nftables</code> across both host (<code>input</code>) and Docker (<code>forward</code>) chains, with escalating multi-day bans and cgroup caps.</dd>
+                </div>
+                <div>
+                    <dt>Per-app Linux isolation</dt>
+                    <dd>Each app runs under its own UID (<code>2001–2999</code>) with <code>no-new-privileges</code>, <code>pids_limit</code>, read-only GitHub deploy keys, and a host-salted AES-256 secrets vault.</dd>
+                </div>
+                <div>
+                    <dt>Zero-downtime Caddy ALB</dt>
+                    <dd>Automatic Let's Encrypt TLS 1.3 and HTTP/3 (QUIC). Builds into the idle slot, runs live HTTP health probes, and reloads routes without dropping active requests.</dd>
+                </div>
+                <div>
+                    <dt>Verified encrypted backups</dt>
+                    <dd>Daily hot backups to Cloudflare R2 or S3 with sandboxed SQLite <code>PRAGMA integrity_check</code> verification, 3-attempt hourly retries, and rolling local retention.</dd>
+                </div>
+                <div>
+                    <dt>Autonomous node watchdogs</dt>
+                    <dd>Unattended Debian/Ubuntu &amp; Docker CE security patches, daily Trivy CVE audits, and Telegram notifications for system upgrades, server reboots, and out-of-band KVM logins.</dd>
+                </div>
+            </dl>
+        </section>
+
+        <section id="setup" class="band">
+            <div class="shell setup">
+                <div>
+                    <h2>Start with one VPS</h2>
+                    <ol>
+                        <li>Clone the repository on macOS or Linux — only Python 3.11+ and OpenSSH are needed locally.</li>
+                        <li>Run <code>./lamo setup</code> against a Debian 12/13 or Ubuntu LTS VPS (currently Debian &amp; Ubuntu nodes only) to install your chosen SSH key and execute all 12 hardening, Caddy, and CrowdSec steps automatically.</li>
+                        <li>Add any Dockerfile or Docker Compose repository with <code>./lamo app add</code> and deploy with zero downtime.</li>
+                    </ol>
+                </div>
+
+                <div class="setup-command">
+                    <div class="setup-command-head">
+                        <p id="setup-cmd-label">From a fresh Debian / Ubuntu VPS</p>
+                        <button type="button" class="copy-btn" id="copy-setup" aria-label="Copy quick start commands">Copy</button>
+                    </div>
+                    <pre role="region" aria-labelledby="setup-cmd-label" tabindex="0"><code id="setup-code">git clone https://github.com/miquelbar/lamo.git
+cd lamo
+./lamo setup
+./lamo app add git@github.com:you/myapp.git</code></pre>
+                    <div class="setup-command-foot">
+                        <a href="https://github.com/miquelbar/lamo#4-quick-start-with-lamo">Read the full documentation</a>
+                        <span class="copy-status" id="copy-status" role="status" aria-live="polite"></span>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer>
+        <div class="shell footer-inner">
+            <a class="brand" href="./">
+                <img src="assets/lamo-icon.png" width="28" height="28" alt="">
+                <span>lamo</span>
+            </a>
+            <nav aria-label="Project links">
+                <a href="https://github.com/miquelbar/lamo">Source code</a>
+                <a href="https://github.com/miquelbar/lamo/blob/master/README.md">README</a>
+                <a href="https://github.com/miquelbar/lamo/actions">CI</a>
+            </nav>
+        </div>
+    </footer>
+
+    <script src="app.js" defer></script>
+</body>
+</html>

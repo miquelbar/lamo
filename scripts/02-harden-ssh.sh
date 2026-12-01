@@ -54,6 +54,7 @@ PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 AuthorizedKeysFile .ssh/authorized_keys
 
 # Limit access to admin user only
@@ -69,6 +70,11 @@ X11Forwarding no
 LogLevel VERBOSE
 ExposeAuthInfo yes
 EOF
+
+# Keep CIS drop-in SSH port synchronized if already installed so sshd does not bind multiple ports
+if [[ -f /etc/ssh/sshd_config.d/99-cis-hardening.conf ]]; then
+    sed -i -E "s/^[[:space:]]*Port[[:space:]]+[0-9]+/Port ${SSH_PORT}/" /etc/ssh/sshd_config.d/99-cis-hardening.conf
+fi
 
 # 3. Install smart SSH intrusion detection alert hook
 echo "==> [02] Installing smart SSH intrusion detection alert hook..."

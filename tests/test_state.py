@@ -70,6 +70,31 @@ class TestStateEngine(unittest.TestCase):
         status = state_mod.get_step_status(step, "abc123456789", record_detected)
         self.assertEqual(status, "COMPLETED (detected)")
 
+    def test_get_step_status_detects_arg_changes(self):
+        step = {"id": "step-ssh", "args": ["SSH_PORT", "ADMIN_USER"]}
+        cfg_old = {"SSH_PORT": "2245", "ADMIN_USER": "testadmin"}
+        cfg_new = {"SSH_PORT": "61420", "ADMIN_USER": "testadmin"}
+
+        record_with_args = {
+            "status": "COMPLETED",
+            "hash": "abc123456789",
+            "args": {"SSH_PORT": "2245", "ADMIN_USER": "testadmin"},
+        }
+        self.assertEqual(
+            state_mod.get_step_status(step, "abc123456789", record_with_args, cfg=cfg_old),
+            "COMPLETED",
+        )
+        self.assertEqual(
+            state_mod.get_step_status(step, "abc123456789", record_with_args, cfg=cfg_new),
+            "CHANGED",
+        )
+        # Legacy record without 'args' stays COMPLETED when script hash matches
+        legacy_record = {"status": "COMPLETED", "hash": "abc123456789"}
+        self.assertEqual(
+            state_mod.get_step_status(step, "abc123456789", legacy_record, cfg=cfg_new),
+            "COMPLETED",
+        )
+
     def test_is_step_completed(self):
         self.assertTrue(state_mod.is_step_completed("COMPLETED"))
         self.assertTrue(state_mod.is_step_completed("COMPLETED (detected)"))
@@ -117,6 +142,18 @@ class TestStateEngine(unittest.TestCase):
             steps_by_id["step-app-user"]["args"],
             ["ADMIN_USER", "DOCKER_LOG_MAX_SIZE", "DOCKER_LOG_MAX_FILES"]
         )
+        self.assertIn("step-crowdsec", steps_by_id)
+        self.assertEqual(steps_by_id["step-crowdsec"]["script"], "12-setup-crowdsec.sh")
+        self.assertEqual(steps_by_id["step-crowdsec"]["args"], ["SSH_PORT"])
+        self.assertTrue((BASE_DIR / "scripts" / "12-setup-crowdsec.sh").exists())
+
+    def test_ssh_identity_opts(self):
+        priv_file = Path(self.test_dir.name) / "id_ed25519"
+        priv_file.write_text("dummy")
+        opts = state_mod._ssh_identity_opts({"SSH_KEY": f"{priv_file}.pub"})
+        self.assertIn(f"-i {priv_file}", opts)
+        self.assertIn("IdentitiesOnly=yes", opts)
+        self.assertEqual(state_mod._ssh_identity_opts({}), "")
 
     def test_check_dependencies(self):
         step_with_deps = {

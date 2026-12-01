@@ -78,18 +78,26 @@ Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-New-Unused-Dependencies "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 
-// Automated reboot at 04:00 UTC if kernel or core C libraries require it
+// Automated reboot at 04:00 if kernel or core C libraries require it
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
 Unattended-Upgrade::Automatic-Reboot-Time "04:00";
-
-// Post-upgrade hook: notify Telegram via bover when security patches are applied
-Unattended-Upgrade::Post-Invoke {
-    "if [ -x /usr/local/bin/bover ]; then sudo -u bover /usr/local/bin/bover system notify-upgrades >/dev/null 2>&1 || true; fi";
-};
 EOF
 
+# Hook apt-daily-upgrade.service to trigger Bover Telegram notification upon completion
+mkdir -p /etc/systemd/system/apt-daily-upgrade.service.d
+cat <<'EOF' > /etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf
+[Unit]
+OnSuccess=bover-upgrades-notify.service
+EOF
+
+# Grant 'bover' read-only access to /var/log/unattended-upgrades via 'adm' group if user exists
+if id bover >/dev/null 2>&1; then
+    usermod -aG adm bover 2>/dev/null || true
+fi
+
 # Ensure systemd timer units for unattended upgrades are enabled
+systemctl daemon-reload 2>/dev/null || true
 systemctl enable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
 
 echo "==> [03] Installing Trivy vulnerability scanner (app & container CVE auditor)..."

@@ -1702,10 +1702,90 @@ services:
         self.assertIn("OnSuccess=bover-upgrades-notify.service", units["/etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf"])
         self.assertIn("/etc/systemd/system/bover-boot-notify.service", units)
         self.assertIn("ExecStart=/usr/local/bin/bover system notify-boot --wait 10", units["/etc/systemd/system/bover-boot-notify.service"])
+        self.assertIn("/etc/systemd/system/bover-watchdog.service", units)
+        self.assertIn("ExecStart=/usr/local/bin/bover watchdog check", units["/etc/systemd/system/bover-watchdog.service"])
+        self.assertIn("/etc/systemd/system/bover-watchdog.timer", units)
 
         ran_cmds = [c[0][0] for c in mock_run.call_args_list]
         self.assertTrue(any("usermod -aG adm bover" in c for c in ran_cmds))
         self.assertTrue(any("systemctl enable bover-boot-notify.service" in c for c in ran_cmds))
+        self.assertTrue(any("systemctl enable --now bover-watchdog.timer" in c for c in ran_cmds))
+
+    def test_watchdog_disabled_by_default_and_deduplicates_alerts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            apps_dir = Path(tmpdir) / "apps"
+            app_dir = apps_dir / "demoapp"
+            app_dir.mkdir(parents=True)
+            (app_dir / "app.json").write_text(json.dumps({
+                "name": "demoapp",
+                "domain": "demoapp.example",
+                "healthcheck": "/api/health",
+            }))
+            db_path = apps_dir / "stats.db"
+
+            with patch.object(bover_mod, "APPS_DIR", apps_dir), \
+                 patch.object(bover_mod, "DB_PATH", db_path), \
+                 patch.object(bover_mod, "run_cmd", return_value="running"), \
+                 patch.object(bover_mod, "_probe_watchdog_url") as mock_probe, \
+                 patch.object(bover_mod, "send_telegram", return_value=True) as mock_tg:
+                # Disabled by default: no-op
+                ok, res = bover_mod.run_watchdog_check()
+                self.assertTrue(ok)
+                self.assertEqual(res, [])
+                mock_probe.assert_not_called()
+
+                # Enable watchdog
+                bover_mod.set_watchdog_enabled(True)
+                self.assertTrue(bover_mod.load_watchdog_config()["enabled"])
+
+                # 1st failure -> DEGRADED, no Telegram alert yet (threshold=2)
+                mock_probe.return_value = (False, None, "timed out")
+                ok1, res1 = bover_mod.run_watchdog_check(now=1000)
+                self.assertFalse(ok1)
+                self.assertEqual(res1[0]["status"], "DEGRADED")
+                mock_tg.assert_not_called()
+
+                # 2nd consecutive failure -> DOWN, sends 1 Telegram alert
+                ok2, res2 = bover_mod.run_watchdog_check(now=1300)
+                self.assertFalse(ok2)
+                self.assertEqual(res2[0]["status"], "DOWN")
+                self.assertEqual(mock_tg.call_count, 1)
+                self.assertIn("SERVICIO CAÍDO", mock_tg.call_args[0][0])
+
+                # 3rd consecutive failure -> still DOWN, deduplicated (no 2nd alert)
+                ok3, _ = bover_mod.run_watchdog_check(now=1600)
+                self.assertFalse(ok3)
+                self.assertEqual(mock_tg.call_count, 1)
+
+                # Recovery -> UP, sends recovery Telegram alert with downtime duration
+                mock_probe.return_value = (True, 200, "")
+                ok4, res4 = bover_mod.run_watchdog_check(now=2200)
+                self.assertTrue(ok4)
+                self.assertEqual(res4[0]["status"], "UP")
+                self.assertEqual(mock_tg.call_count, 2)
+                self.assertIn("SERVICIO RECUPERADO", mock_tg.call_args[0][0])
+                self.assertIn("20m", mock_tg.call_args[0][0])
+
+    def test_probe_watchdog_url_uses_urllib_and_handles_http_codes(self):
+        class _FakeResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(bover_mod.urllib.request, "urlopen", return_value=_FakeResp()):
+            ok, code, err = bover_mod._probe_watchdog_url("https://demoapp.example/api/health", health_path="/api/health", retries=0)
+            self.assertTrue(ok)
+            self.assertEqual(code, 200)
+            self.assertEqual(err, "")
+
+        err_502 = bover_mod.urllib.error.HTTPError("https://demoapp.example/api/health", 502, "Bad Gateway", {}, None)
+        with patch.object(bover_mod.urllib.request, "urlopen", side_effect=err_502):
+            ok, code, err = bover_mod._probe_watchdog_url("https://demoapp.example/api/health", health_path="/api/health", retries=0)
+            self.assertFalse(ok)
+            self.assertEqual(code, 502)
+            self.assertIn("502", err)
 
 
 if __name__ == "__main__":

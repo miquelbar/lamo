@@ -145,7 +145,19 @@ class TestStateEngine(unittest.TestCase):
         self.assertIn("step-crowdsec", steps_by_id)
         self.assertEqual(steps_by_id["step-crowdsec"]["script"], "12-setup-crowdsec.sh")
         self.assertEqual(steps_by_id["step-crowdsec"]["args"], ["SSH_PORT"])
-        self.assertTrue((BASE_DIR / "scripts" / "12-setup-crowdsec.sh").exists())
+        crowdsec_script = BASE_DIR / "scripts" / "12-setup-crowdsec.sh"
+        self.assertTrue(crowdsec_script.exists())
+
+    def test_crowdsec_script_does_not_flush_docker_nftables(self):
+        script_text = (BASE_DIR / "scripts" / "12-setup-crowdsec.sh").read_text()
+        active_lines = "\n".join(
+            line for line in script_text.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        # Starting/enabling nftables.service runs Debian's default `flush ruleset`,
+        # wiping Docker's iptables-nft NAT/DNAT rules and breaking container DNS/Caddy.
+        self.assertNotRegex(active_lines, r"systemctl\s+(enable|start|restart|reload)[^\n]*\bnftables\b")
+        self.assertNotIn("flush ruleset", active_lines)
 
     def test_ssh_identity_opts(self):
         priv_file = Path(self.test_dir.name) / "id_ed25519"
@@ -186,6 +198,120 @@ class TestStateEngine(unittest.TestCase):
         ok, err = state_mod.check_dependencies(step_with_deps, remote_ready)
         self.assertTrue(ok)
         self.assertEqual(err, "")
+
+    def test_evaluate_e2e_report_healthy_node(self):
+        remote_report = {
+            "services": {
+                "docker_installed": True,
+                "docker_active": True,
+                "fail2ban_installed": True,
+                "fail2ban_active": True,
+                "crowdsec_installed": True,
+                "crowdsec_active": True,
+                "crowdsec_bouncer_installed": True,
+                "crowdsec_bouncer_active": True,
+                "nftables_enabled": False,
+                "nftables_active": False,
+                "nftables_flushes_ruleset": True,
+            },
+            "ip_forward": "1",
+            "docker_nat": {
+                "userland_proxy": False,
+                "postrouting_masquerade": True,
+                "caddy_running": True,
+                "caddy_dnat_80": True,
+                "caddy_dnat_443": True,
+            },
+            "crowdsec_nft": {"ok": True, "tables": ["table ip nat", "table ip crowdsec"], "has_crowdsec_ip": True},
+            "container_dns": {"ok": True, "image": "alpine:latest", "error": ""},
+            "apps": [{"name": "demo-api", "domain": "demo-api.example.net", "healthcheck": "/api/health", "active_slot": "green", "container_running": True}],
+        }
+        probes = [{"url": "https://demo-api.example.net/api/health", "ok": True, "status_code": 200, "error": ""}]
+        passed, checks = state_mod.evaluate_e2e_report(remote_report, external_probes=probes)
+        self.assertTrue(passed)
+        self.assertTrue(all(c["status"] == "PASS" for c in checks))
+
+    def test_evaluate_e2e_report_detects_nftables_flush_outage(self):
+        # Exact signature of the 2026-12-01 outage when nftables.service flushed Docker NAT
+        remote_report = {
+            "services": {
+                "docker_installed": True,
+                "docker_active": True,
+                "fail2ban_installed": True,
+                "fail2ban_active": True,
+                "crowdsec_installed": True,
+                "crowdsec_active": True,
+                "crowdsec_bouncer_installed": True,
+                "crowdsec_bouncer_active": True,
+                "nftables_enabled": True,
+                "nftables_active": True,
+                "nftables_flushes_ruleset": True,
+            },
+            "ip_forward": "1",
+            "docker_nat": {
+                "userland_proxy": False,
+                "postrouting_masquerade": False,
+                "caddy_running": True,
+                "caddy_dnat_80": False,
+                "caddy_dnat_443": False,
+            },
+            "crowdsec_nft": {"ok": True, "tables": ["table ip crowdsec"], "has_crowdsec_ip": True},
+            "container_dns": {"ok": False, "image": "alpine:latest", "error": "connection timed out"},
+            "apps": [{"name": "demo-api", "domain": "demo-api.example.net", "healthcheck": "/api/health", "active_slot": "blue", "container_running": True}],
+        }
+        probes = [{"url": "https://demo-api.example.net/api/health", "ok": False, "status_code": None, "error": "timed out"}]
+        passed, checks = state_mod.evaluate_e2e_report(remote_report, external_probes=probes)
+        self.assertFalse(passed)
+        failed_names = {c["name"] for c in checks if c["status"] == "FAIL"}
+        self.assertIn("nftables flush-ruleset hazard", failed_names)
+        self.assertIn("Docker NAT MASQUERADE", failed_names)
+        self.assertIn("Caddy Gateway DNAT (80/443)", failed_names)
+        self.assertIn("Container DNS egress (build path)", failed_names)
+        self.assertIn("External HTTPS E2E (https://demo-api.example.net/api/health)", failed_names)
+
+    def test_execute_step_blocks_completion_when_e2e_gate_fails(self):
+        script_file = self.scripts_dir / "12-setup-crowdsec.sh"
+        script_file.write_text("#!/bin/bash\necho ok\n")
+        step = {
+            "id": "step-crowdsec",
+            "script": "12-setup-crowdsec.sh",
+            "args": ["SSH_PORT"],
+            "bootstrap": False,
+            "depends_on": [],
+        }
+        cfg = {"SERVER_IP": "192.0.2.10", "ADMIN_USER": "admin", "SSH_PORT": "2245"}
+
+        with patch.object(state_mod, "SCRIPTS_DIR", self.scripts_dir), \
+             patch.object(state_mod, "ssh_run", return_value=(True, "", "")), \
+             patch.object(state_mod, "scp_upload", return_value=True), \
+             patch.object(state_mod, "verify_node_e2e", return_value=(False, [])) as mock_verify, \
+             patch.object(state_mod, "update_remote_state") as mock_update:
+            ok = state_mod.execute_step(step, cfg, force=True, remote_state={}, verify=True)
+            self.assertFalse(ok)
+            mock_verify.assert_called_once()
+            mock_update.assert_not_called()
+
+    def test_execute_step_records_completion_when_e2e_gate_passes(self):
+        script_file = self.scripts_dir / "12-setup-crowdsec.sh"
+        script_file.write_text("#!/bin/bash\necho ok\n")
+        step = {
+            "id": "step-crowdsec",
+            "script": "12-setup-crowdsec.sh",
+            "args": ["SSH_PORT"],
+            "bootstrap": False,
+            "depends_on": [],
+        }
+        cfg = {"SERVER_IP": "192.0.2.10", "ADMIN_USER": "admin", "SSH_PORT": "2245"}
+
+        with patch.object(state_mod, "SCRIPTS_DIR", self.scripts_dir), \
+             patch.object(state_mod, "ssh_run", return_value=(True, "", "")), \
+             patch.object(state_mod, "scp_upload", return_value=True), \
+             patch.object(state_mod, "verify_node_e2e", return_value=(True, [])) as mock_verify, \
+             patch.object(state_mod, "update_remote_state") as mock_update:
+            ok = state_mod.execute_step(step, cfg, force=True, remote_state={}, verify=True)
+            self.assertTrue(ok)
+            mock_verify.assert_called_once()
+            mock_update.assert_called_once()
 
 
 if __name__ == "__main__":

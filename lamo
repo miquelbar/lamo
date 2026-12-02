@@ -1085,7 +1085,7 @@ def bootstrap_vps_wizard(base_cfg, args=None):
     return cfg
 
 
-def cmd_setup(cfg, force=False, skip_login_check=False):
+def cmd_setup(cfg, force=False, skip_login_check=False, skip_verify=False):
     """Verify/bootstrap SSH login and execute all pending or changed provisioning steps automatically."""
     if not skip_login_check:
         if not ensure_ssh_login_and_key(cfg):
@@ -1094,32 +1094,51 @@ def cmd_setup(cfg, force=False, skip_login_check=False):
     cmd = [sys.executable, str(state_script), "apply"]
     if force:
         cmd.append("--force")
+    if skip_verify:
+        cmd.append("--skip-verify")
     res = subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
     if res.returncode == 0:
         print(f"\n{GREEN}✨ Node '{cfg.get('NODE_NAME')}' ({cfg['SERVER_IP']}:{cfg['SSH_PORT']}) is fully provisioned and ready!{RESET}")
         print(f"   • Open SSH session:     {CYAN}./lamo node ssh{RESET}")
+        print(f"   • Run E2E health check: {CYAN}./lamo node verify{RESET}")
         print(f"   • Configure Telegram:   {CYAN}./lamo telegram{RESET}")
         print(f"   • Deploy an app:        {CYAN}./lamo app add{RESET}\n")
     else:
         sys.exit(res.returncode)
 
 
-def cmd_apply(cfg, force=False):
+def cmd_apply(cfg, force=False, skip_verify=False):
     """Execute all provisioning steps."""
     state_script = BASE_DIR / "scripts" / "state.py"
     cmd = [sys.executable, str(state_script), "apply"]
     if force:
         cmd.append("--force")
-    subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
+    if skip_verify:
+        cmd.append("--skip-verify")
+    res = subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
+    if res.returncode != 0:
+        sys.exit(res.returncode)
 
 
-def cmd_step(cfg, step_name, force=False):
+def cmd_step(cfg, step_name, force=False, skip_verify=False):
     """Run an individual provisioning step."""
     state_script = BASE_DIR / "scripts" / "state.py"
     cmd = [sys.executable, str(state_script), "run", step_name]
     if force:
         cmd.append("--force")
-    subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
+    if skip_verify:
+        cmd.append("--skip-verify")
+    res = subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+
+def cmd_verify(cfg):
+    """Run live E2E verification harness on node (services, Docker NAT, container DNS, external app HTTPS)."""
+    state_script = BASE_DIR / "scripts" / "state.py"
+    cmd = [sys.executable, str(state_script), "verify"]
+    res = subprocess.run(cmd, cwd=BASE_DIR, env=get_node_env(cfg))
+    return res.returncode
 
 
 def cmd_update_node(cfg):
@@ -1559,13 +1578,16 @@ def cmd_node_action(base_cfg, args):
                 cfg = bootstrap_vps_wizard(base_cfg, args)
             else:
                 cfg, _ = resolve_active_node(base_cfg, target)
-        cmd_setup(cfg, force=getattr(args, "force", False))
+        cmd_setup(cfg, force=getattr(args, "force", False), skip_verify=getattr(args, "skip_verify", False))
     elif action == "apply":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
-        cmd_apply(cfg, force=getattr(args, "force", False))
+        cmd_apply(cfg, force=getattr(args, "force", False), skip_verify=getattr(args, "skip_verify", False))
     elif action == "step":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
-        cmd_step(cfg, args.name, force=getattr(args, "force", False))
+        cmd_step(cfg, args.name, force=getattr(args, "force", False), skip_verify=getattr(args, "skip_verify", False))
+    elif action in ("verify", "check"):
+        cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_name", None) or getattr(args, "target_node", None))
+        sys.exit(cmd_verify(cfg))
     elif action in ("update", "update-node"):
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
         cmd_update_node(cfg)
@@ -1880,6 +1902,7 @@ Examples:
   lamo node settings             # View node settings (SSH port, user, retention...)
   lamo node settings --ssh-port 61420  # Safely migrate SSH port on live node
   lamo node status               # Inspect server provisioning state
+  lamo node verify               # Run live E2E health check (NAT, DNS, CrowdSec, HTTPS)
   lamo node stats                # Display host system telemetry (CPU, RAM, Disk, Docker)
   lamo node setup                # Run pending provisioning steps on node
   lamo node apps node-1          # List applications running on specific node
@@ -1939,6 +1962,7 @@ Examples:
     top_setup_p.add_argument("--bootstrap-port", type=int, default=None, help="Initial provider SSH port (default: 22)")
     top_setup_p.add_argument("--runtime", "--container-runtime", choices=["docker", "podman"], default=None, help="Container engine runtime (default: docker)")
     top_setup_p.add_argument("--force", "-f", action="store_true", help="Force re-running all provisioning steps")
+    top_setup_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
 
     # 0b. Top-level 'lamo settings' (View or configure node settings, including SSH port)
     top_settings_p = subparsers.add_parser(
@@ -1951,7 +1975,7 @@ Examples:
     node_p = subparsers.add_parser(
         "node",
         aliases=["nodes", "server", "servers"],
-        help="Manage server nodes (settings, status, stats, setup, apply, step, ping, ssh, caddy, add, rm)",
+        help="Manage server nodes (settings, status, verify, stats, setup, apply, step, ping, ssh, caddy, add, rm)",
     )
     node_sub = node_p.add_subparsers(dest="node_action", help="Node action")
     node_sub.add_parser("list", aliases=["ls"], help="List all registered cattle server nodes")
@@ -1959,6 +1983,8 @@ Examples:
     _add_node_settings_args(n_settings_p)
     n_status_p = node_sub.add_parser("status", help="Inspect node provisioning state & checksums")
     n_status_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
+    n_verify_p = node_sub.add_parser("verify", aliases=["check"], help="Run live E2E health check (services, Docker NAT, container DNS, external HTTPS)")
+    n_verify_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
     n_stats_p = node_sub.add_parser("stats", help="Display host system telemetry (CPU, RAM, Disk, Uptime, Docker)")
     n_stats_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
     n_apps_p = node_sub.add_parser("apps", help="List applications running on a specific node")
@@ -1977,11 +2003,14 @@ Examples:
     n_setup_p.add_argument("--bootstrap-port", type=int, default=None, help="Initial provider SSH port (default: 22)")
     n_setup_p.add_argument("--runtime", "--container-runtime", choices=["docker", "podman"], default=None, help="Container engine runtime (default: docker)")
     n_setup_p.add_argument("--force", "-f", action="store_true", help="Force execution even if checksum matches")
+    n_setup_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
     n_apply_p = node_sub.add_parser("apply", help="Execute all provisioning steps")
     n_apply_p.add_argument("--force", "-f", action="store_true", help="Force execution")
+    n_apply_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
     n_step_p = node_sub.add_parser("step", help="Run an individual provisioning step on node")
     n_step_p.add_argument("name", help="Step name (e.g. step-swap, step-cis, step-gateway)")
     n_step_p.add_argument("--force", "-f", action="store_true", help="Force execution")
+    n_step_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
     node_sub.add_parser("update", aliases=["update-node"], help="Push latest 'bover' CLI and gateway templates to node")
     n_caddy_p = node_sub.add_parser("caddy", help="Manage central Caddy reverse proxy gateway")
     n_caddy_p.add_argument("action", choices=["status", "stats", "reload", "logs"], default="status", nargs="?")

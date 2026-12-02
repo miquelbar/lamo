@@ -563,6 +563,26 @@ class TestLamoArgparse(unittest.TestCase):
                 self.assertEqual(passed_args.ssh_port, 61420)
                 self.assertTrue(passed_args.local_only)
 
+    def test_node_verify_cli_dispatches_and_propagates_exit_code(self):
+        base_cfg = {
+            "SERVER_IP": "127.0.0.1",
+            "ADMIN_USER": "test",
+            "SSH_PORT": "2245",
+            "SERVER_HOSTNAME": "test",
+        }
+        for argv, rc in (
+            (["lamo", "node", "verify"], 0),
+            (["lamo", "node", "check"], 1),
+        ):
+            with patch("sys.argv", argv), \
+                 patch.object(lamo_mod, "load_base_config", return_value=base_cfg), \
+                 patch.object(lamo_mod, "resolve_active_node", return_value=(base_cfg, {})), \
+                 patch.object(lamo_mod, "cmd_verify", return_value=rc) as mock_verify:
+                with self.assertRaises(SystemExit) as cm:
+                    lamo_mod.main()
+                self.assertEqual(cm.exception.code, rc)
+                mock_verify.assert_called_once_with(base_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

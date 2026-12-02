@@ -36,3 +36,6 @@ jobs:
 
       - name: Reproduce and verify Git permission recovery as separate users
         run: sudo bash tests/git-permission-recovery.sh
+
+      - name: Verify Docker networking and CrowdSec nftables coexistence E2E
+        run: sudo bash tests/e2e-firewall-docker.sh

@@ -123,9 +123,12 @@ MemoryMax=96M
 EOF
 
 # 6. Ensure CrowdSec is running first, then configure & register firewall bouncer
+# NOTE: Do NOT enable/start nftables.service here — Debian's default /etc/nftables.conf
+# begins with `flush ruleset`, which wipes Docker's iptables-nft NAT/DNAT/MASQUERADE
+# rules and Fail2ban chains on a running host. crowdsec-firewall-bouncer manages its
+# own nftables tables directly via netlink without needing nftables.service.
 echo "==> [12] Starting CrowdSec Security Engine..."
 systemctl daemon-reload
-systemctl enable --now nftables >/dev/null 2>&1 || true
 systemctl enable crowdsec >/dev/null 2>&1 || true
 systemctl restart crowdsec
 sleep 2

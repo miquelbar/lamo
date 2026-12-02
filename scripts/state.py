@@ -14,6 +14,8 @@ import shlex
 import hashlib
 import argparse
 import subprocess
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -171,6 +173,17 @@ ALL_STEPS = [
         "depends_on": ["step-system", "step-gateway"],
     },
 ]
+
+# Steps that mutate networking, firewall, kernel, container engine, or gateway
+# and therefore trigger an automatic post-step live E2E health gate.
+E2E_VERIFY_STEPS = {
+    "step-system",
+    "step-docker",
+    "step-app-user",
+    "step-cis",
+    "step-gateway",
+    "step-crowdsec",
+}
 
 
 def calculate_local_hash(step):
@@ -476,8 +489,416 @@ def check_dependencies(step, remote_state):
     return True, ""
 
 
-def execute_step(step, cfg, force=False, remote_state=None):
-    """Run a single step if needed."""
+_REMOTE_E2E_PROBE = r"""
+import glob, json, os, re, shutil, subprocess
+
+def run(cmd, timeout=15):
+    try:
+        r = subprocess.run(
+            cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+def svc_installed(name):
+    rc, out, _ = run(f"systemctl list-unit-files {name}.service 2>/dev/null")
+    return rc == 0 and f"{name}.service" in out
+
+def svc_active(name):
+    rc, out, _ = run(f"systemctl is-active {name}.service 2>/dev/null")
+    return out == "active"
+
+def svc_enabled(name):
+    rc, out, _ = run(f"systemctl is-enabled {name}.service 2>/dev/null")
+    return out == "enabled"
+
+nft_flushes = False
+if os.path.exists("/etc/nftables.conf"):
+    try:
+        with open("/etc/nftables.conf") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#") and "flush ruleset" in s:
+                    nft_flushes = True
+                    break
+    except Exception:
+        pass
+
+docker_installed = bool(shutil.which("docker")) and svc_installed("docker")
+docker_active = svc_active("docker") if docker_installed else False
+podman_installed = bool(shutil.which("podman")) and svc_installed("podman.socket")
+podman_active = svc_active("podman.socket") if podman_installed else False
+
+report = {
+    "services": {
+        "docker_installed": docker_installed,
+        "docker_active": docker_active,
+        "podman_installed": podman_installed,
+        "podman_active": podman_active,
+        "fail2ban_installed": svc_installed("fail2ban"),
+        "fail2ban_active": svc_active("fail2ban"),
+        "crowdsec_installed": svc_installed("crowdsec"),
+        "crowdsec_active": svc_active("crowdsec"),
+        "crowdsec_bouncer_installed": svc_installed("crowdsec-firewall-bouncer"),
+        "crowdsec_bouncer_active": svc_active("crowdsec-firewall-bouncer"),
+        "nftables_enabled": svc_enabled("nftables"),
+        "nftables_active": svc_active("nftables"),
+        "nftables_flushes_ruleset": nft_flushes,
+    },
+    "ip_forward": "",
+    "docker_nat": {},
+    "crowdsec_nft": {},
+    "container_dns": None,
+    "apps": [],
+}
+
+try:
+    with open("/proc/sys/net/ipv4/ip_forward") as f:
+        report["ip_forward"] = f.read().strip()
+except Exception:
+    pass
+
+if docker_active:
+    daemon_cfg = {}
+    if os.path.exists("/etc/docker/daemon.json"):
+        try:
+            with open("/etc/docker/daemon.json") as f:
+                daemon_cfg = json.load(f)
+        except Exception:
+            pass
+    userland_proxy = daemon_cfg.get("userland-proxy", True)
+
+    _, postrouting, _ = run("iptables -t nat -S POSTROUTING 2>/dev/null")
+    _, docker_chain, _ = run("iptables -t nat -S DOCKER 2>/dev/null")
+    has_masq = bool(re.search(r"-j\s+MASQUERADE\b", postrouting))
+
+    _, caddy_state, _ = run("docker inspect -f '{{.State.Running}}' caddy-gateway 2>/dev/null")
+    caddy_running = caddy_state == "true"
+    has_dnat_80 = bool(re.search(r"--dport\s+80\b.*-j\s+DNAT\b", docker_chain))
+    has_dnat_443 = bool(re.search(r"--dport\s+443\b.*-j\s+DNAT\b", docker_chain))
+
+    report["docker_nat"] = {
+        "userland_proxy": userland_proxy,
+        "postrouting_masquerade": has_masq,
+        "caddy_running": caddy_running,
+        "caddy_dnat_80": has_dnat_80,
+        "caddy_dnat_443": has_dnat_443,
+    }
+
+    # Pick a locally cached lightweight image so we never waste bandwidth pulling during verify
+    _, imgs_out, _ = run("docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null")
+    local_imgs = [line.strip() for line in imgs_out.splitlines() if line.strip() and "<none>" not in line]
+
+    probe_img = None
+    probe_cmd = None
+    for img in local_imgs:
+        if img.startswith("alpine:") or img.startswith("busybox:"):
+            probe_img = img
+            probe_cmd = "sh -c 'nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null'"
+            break
+    if not probe_img:
+        for img in local_imgs:
+            if img.startswith("python:"):
+                probe_img = img
+                probe_cmd = "python3 -c \"import socket; socket.getaddrinfo('registry.npmjs.org', 443); socket.getaddrinfo('pypi.org', 443)\""
+                break
+    if not probe_img:
+        for img in local_imgs:
+            if img.startswith("node:"):
+                probe_img = img
+                probe_cmd = "node -e \"const d=require('dns').promises; Promise.all([d.lookup('registry.npmjs.org'), d.lookup('pypi.org')]).catch(()=>process.exit(1))\""
+                break
+    if not probe_img:
+        probe_img = "alpine:latest"
+        probe_cmd = "sh -c 'nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null'"
+
+    rc, _, err = run(f"docker run --rm --network bridge {probe_img} {probe_cmd}", timeout=15)
+    report["container_dns"] = {
+        "ok": rc == 0,
+        "image": probe_img,
+        "error": "" if rc == 0 else (err or f"exit {rc}"),
+    }
+
+if report["services"]["crowdsec_bouncer_active"]:
+    rc, tables_out, err = run("nft list tables 2>/dev/null")
+    tables = [line.strip() for line in tables_out.splitlines() if line.strip()]
+    report["crowdsec_nft"] = {
+        "ok": rc == 0,
+        "tables": tables,
+        "has_crowdsec_ip": any("table ip crowdsec" == t or t.startswith("table ip crowdsec ") for t in tables),
+        "error": err,
+    }
+
+# Collect deployed Bover apps for external HTTPS E2E probing
+for cfg_path in sorted(glob.glob("/opt/apps/*/app.json")):
+    app_dir = os.path.dirname(cfg_path)
+    app_name = os.path.basename(app_dir)
+    if app_name in ("gateway", "shared", "backups"):
+        continue
+    try:
+        with open(cfg_path) as f:
+            cfg_data = json.load(f)
+    except Exception:
+        continue
+    domain = (cfg_data.get("domain") or "").strip()
+    if not domain:
+        continue
+    healthcheck = (cfg_data.get("healthcheck") or "/").strip() or "/"
+    if not healthcheck.startswith("/"):
+        healthcheck = "/" + healthcheck
+    active_slot = ""
+    for sf in (".bover-state.json", ".lamo-state.json"):
+        sp = os.path.join(app_dir, sf)
+        if os.path.exists(sp):
+            try:
+                with open(sp) as f:
+                    active_slot = (json.load(f).get("active_slot") or "").strip()
+                break
+            except Exception:
+                pass
+    container_running = None
+    if docker_active and active_slot:
+        _, c_state, _ = run(f"docker inspect -f '{{{{.State.Running}}}}' {app_name}-{active_slot} 2>/dev/null")
+        container_running = c_state == "true"
+    report["apps"].append({
+        "name": app_name,
+        "domain": domain,
+        "healthcheck": healthcheck,
+        "active_slot": active_slot,
+        "container_running": container_running,
+    })
+
+print(json.dumps(report))
+"""
+
+
+def probe_external_https(domain, path="/", timeout=10):
+    """Perform a live external HTTPS GET probe from the operator machine through DNS, firewall, DNAT, and Caddy."""
+    clean_path = path if str(path).startswith("/") else f"/{path}"
+    url = f"https://{domain}{clean_path}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "lamo-e2e-verify/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", 200)
+            return {"url": url, "ok": 200 <= code < 400, "status_code": code, "error": ""}
+    except urllib.error.HTTPError as exc:
+        # On default '/' paths, 401/403 still confirms TLS + Caddy + app reachability;
+        # explicit healthcheck paths must return 2xx/3xx; 5xx always fails.
+        ok = (clean_path == "/" and 200 <= exc.code < 500)
+        return {"url": url, "ok": ok, "status_code": exc.code, "error": "" if ok else f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"url": url, "ok": False, "status_code": None, "error": str(exc)}
+
+
+def evaluate_e2e_report(remote_report, external_probes=None):
+    """Evaluate remote infrastructure facts and external HTTPS probes into structured pass/fail checks."""
+    checks = []
+    services = remote_report.get("services") or {}
+    docker_installed = bool(services.get("docker_installed"))
+    docker_active = bool(services.get("docker_active"))
+    docker_nat = remote_report.get("docker_nat") or {}
+    crowdsec_nft = remote_report.get("crowdsec_nft") or {}
+
+    if docker_installed:
+        checks.append({
+            "name": "docker.service",
+            "status": "PASS" if docker_active else "FAIL",
+            "detail": "active" if docker_active else "not active",
+            "remediation": "" if docker_active else "sudo systemctl restart docker",
+        })
+
+    if services.get("fail2ban_installed"):
+        ok = bool(services.get("fail2ban_active"))
+        checks.append({
+            "name": "fail2ban.service",
+            "status": "PASS" if ok else "FAIL",
+            "detail": "active" if ok else "not active",
+            "remediation": "" if ok else "sudo systemctl restart fail2ban",
+        })
+
+    if services.get("crowdsec_installed"):
+        cs_ok = bool(services.get("crowdsec_active"))
+        checks.append({
+            "name": "crowdsec.service",
+            "status": "PASS" if cs_ok else "FAIL",
+            "detail": "active" if cs_ok else "not active",
+            "remediation": "" if cs_ok else "sudo systemctl restart crowdsec",
+        })
+
+    if services.get("crowdsec_bouncer_installed"):
+        b_ok = bool(services.get("crowdsec_bouncer_active"))
+        checks.append({
+            "name": "crowdsec-firewall-bouncer.service",
+            "status": "PASS" if b_ok else "FAIL",
+            "detail": "active" if b_ok else "not active",
+            "remediation": "" if b_ok else "sudo systemctl restart crowdsec-firewall-bouncer",
+        })
+        if b_ok:
+            has_table = bool(crowdsec_nft.get("has_crowdsec_ip"))
+            checks.append({
+                "name": "crowdsec nftables table",
+                "status": "PASS" if has_table else "FAIL",
+                "detail": "table ip crowdsec loaded" if has_table else "table ip crowdsec missing from nft ruleset",
+                "remediation": "" if has_table else "sudo systemctl restart crowdsec-firewall-bouncer",
+            })
+
+    if docker_active:
+        # Guard against nftables.service flushing Docker's iptables-nft rules
+        nft_hazard = (
+            bool(services.get("nftables_flushes_ruleset"))
+            and (bool(services.get("nftables_enabled")) or bool(services.get("nftables_active")))
+        )
+        checks.append({
+            "name": "nftables flush-ruleset hazard",
+            "status": "FAIL" if nft_hazard else "PASS",
+            "detail": (
+                "nftables.service is enabled/active with `flush ruleset` in /etc/nftables.conf (wipes Docker NAT!)"
+                if nft_hazard
+                else "nftables.service disabled/safe alongside Docker"
+            ),
+            "remediation": (
+                "sudo systemctl disable --now nftables && sudo systemctl restart docker fail2ban crowdsec-firewall-bouncer"
+                if nft_hazard
+                else ""
+            ),
+        })
+
+        ip_fwd_ok = str(remote_report.get("ip_forward", "")).strip() == "1"
+        checks.append({
+            "name": "kernel net.ipv4.ip_forward",
+            "status": "PASS" if ip_fwd_ok else "FAIL",
+            "detail": "net.ipv4.ip_forward = 1" if ip_fwd_ok else f"net.ipv4.ip_forward = {remote_report.get('ip_forward', '?')}",
+            "remediation": "" if ip_fwd_ok else "sudo sysctl -w net.ipv4.ip_forward=1",
+        })
+
+        masq_ok = bool(docker_nat.get("postrouting_masquerade"))
+        checks.append({
+            "name": "Docker NAT MASQUERADE",
+            "status": "PASS" if masq_ok else "FAIL",
+            "detail": (
+                "POSTROUTING MASQUERADE rules present"
+                if masq_ok
+                else "iptables -t nat POSTROUTING has NO MASQUERADE rules (containers have no outbound internet/DNS)"
+            ),
+            "remediation": "" if masq_ok else "sudo systemctl restart docker && sudo systemctl restart crowdsec-firewall-bouncer",
+        })
+
+        if docker_nat.get("caddy_running"):
+            userland_proxy = docker_nat.get("userland_proxy", True)
+            dnat_ok = bool(docker_nat.get("caddy_dnat_80")) and bool(docker_nat.get("caddy_dnat_443"))
+            if not userland_proxy or dnat_ok:
+                checks.append({
+                    "name": "Caddy Gateway DNAT (80/443)",
+                    "status": "PASS" if dnat_ok else "FAIL",
+                    "detail": (
+                        "ports 80 & 443 DNAT rules active"
+                        if dnat_ok
+                        else f"missing Docker DNAT rules (80={docker_nat.get('caddy_dnat_80')}, 443={docker_nat.get('caddy_dnat_443')}) with userland-proxy=false"
+                    ),
+                    "remediation": "" if dnat_ok else "sudo systemctl restart docker && sudo systemctl restart crowdsec-firewall-bouncer",
+                })
+
+        dns_info = remote_report.get("container_dns")
+        if isinstance(dns_info, dict):
+            dns_ok = bool(dns_info.get("ok"))
+            img = dns_info.get("image", "container")
+            checks.append({
+                "name": "Container DNS egress (build path)",
+                "status": "PASS" if dns_ok else "FAIL",
+                "detail": (
+                    f"resolved registry.npmjs.org & pypi.org from {img}"
+                    if dns_ok
+                    else f"DNS lookup failed inside {img}: {dns_info.get('error', 'unknown error')}"
+                ),
+                "remediation": "" if dns_ok else "sudo systemctl restart docker && sudo systemctl restart crowdsec-firewall-bouncer",
+            })
+
+    for app in remote_report.get("apps") or []:
+        name = app.get("name", "app")
+        if app.get("container_running") is False:
+            checks.append({
+                "name": f"App container ({name})",
+                "status": "FAIL",
+                "detail": f"{name}-{app.get('active_slot', '?')} is not running",
+                "remediation": f"./lamo app restart {name}",
+            })
+
+    for probe in external_probes or []:
+        url = probe.get("url", "https://?")
+        p_ok = bool(probe.get("ok"))
+        code = probe.get("status_code")
+        err = probe.get("error", "")
+        checks.append({
+            "name": f"External HTTPS E2E ({url})",
+            "status": "PASS" if p_ok else "FAIL",
+            "detail": f"HTTP {code}" if p_ok else (err or f"HTTP {code}"),
+            "remediation": "" if p_ok else "Inspect Caddy DNAT/firewall rules and container logs (./lamo node caddy logs)",
+        })
+
+    passed = all(c["status"] != "FAIL" for c in checks)
+    return passed, checks
+
+
+def verify_node_e2e(cfg, verbose=True):
+    """Run live end-to-end verification of services, firewall/Docker NAT, container DNS, and external app HTTPS."""
+    node_label = cfg.get("NODE_NAME", cfg.get("SERVER_HOSTNAME", cfg.get("SERVER_IP", "node")))
+    if verbose:
+        print(f"\n==================================================================")
+        print(f" ==> E2E VERIFICATION HARNESS :: {node_label} ({cfg.get('SERVER_IP')})")
+        print(f"==================================================================")
+
+    ok, out, err = ssh_run("sudo python3 -", cfg, bootstrap=False, capture=True, input_str=_REMOTE_E2E_PROBE)
+    if not ok or not out:
+        if verbose:
+            print(f"  [✗] SSH & remote probe failed: {err or 'no output'}")
+        return False, [{"name": "SSH remote probe", "status": "FAIL", "detail": err or "unreachable", "remediation": "Verify SSH connectivity (./lamo node ping)"}]
+
+    try:
+        remote_report = json.loads(out)
+    except Exception as exc:
+        if verbose:
+            print(f"  [✗] Could not parse remote verification JSON: {exc}")
+        return False, [{"name": "Remote probe JSON", "status": "FAIL", "detail": str(exc), "remediation": ""}]
+
+    external_probes = []
+    for app in remote_report.get("apps") or []:
+        domain = app.get("domain")
+        if domain:
+            external_probes.append(probe_external_https(domain, app.get("healthcheck", "/")))
+
+    passed, checks = evaluate_e2e_report(remote_report, external_probes=external_probes)
+
+    if verbose:
+        for c in checks:
+            icon = "✓" if c["status"] == "PASS" else "✗"
+            print(f"  [{icon}] {c['name']:<38} {c['detail']}")
+            if c["status"] == "FAIL" and c.get("remediation"):
+                print(f"      └── Fix: {c['remediation']}")
+        print("-" * 66)
+        if passed:
+            print(f" ✅ E2E VERIFICATION PASSED ({len(checks)}/{len(checks)} checks green).")
+        else:
+            failed_n = sum(1 for c in checks if c["status"] == "FAIL")
+            print(f" ❌ E2E VERIFICATION FAILED ({failed_n}/{len(checks)} checks broken)!")
+        print("=" * 66)
+
+    return passed, checks
+
+
+def execute_step(step, cfg, force=False, remote_state=None, verify=True):
+    """Run a single step if needed, followed by an automatic E2E health gate for infrastructure steps."""
     local_hash = calculate_local_hash(step)
     record = remote_state.get(step["id"]) if remote_state else None
     status = get_step_status(step, local_hash, record, cfg=cfg)
@@ -522,19 +943,30 @@ def execute_step(step, cfg, force=False, remote_state=None):
     ok, _, _ = ssh_run(remote_cmd, cfg, bootstrap=step["bootstrap"], capture=False)
     if not ok:
         print(f"ERROR: Execution failed for {step['id']}")
+        ssh_run("rm -rf /tmp/provision-scripts", cfg, bootstrap=step["bootstrap"], capture=True)
         return False
 
-    # 4. Update state
+    # 4. Clean up temporary uploaded scripts
+    ssh_run("rm -rf /tmp/provision-scripts", cfg, bootstrap=step["bootstrap"], capture=True)
+
+    # 5. Post-step live E2E health gate before recording step as COMPLETED
+    if verify and step["id"] in E2E_VERIFY_STEPS:
+        e2e_ok, _ = verify_node_e2e(cfg, verbose=True)
+        if not e2e_ok:
+            print(f"\nERROR: Post-step E2E verification FAILED after [{step['id']}].")
+            print("       Step was NOT recorded as COMPLETED. Fix the broken checks above before continuing.")
+            return False
+
+    # 6. Update state
     step_args = {k: str(cfg.get(k, "")) for k in step.get("args", [])}
     update_remote_state(step["id"], local_hash, cfg, step_args=step_args)
+    if remote_state is not None:
+        remote_state[step["id"]] = {"status": "COMPLETED", "hash": local_hash, "args": step_args}
     print(f"==> [{step['id']}] Step succeeded and recorded in remote state.")
-
-    # 5. Clean up temporary uploaded scripts
-    ssh_run("rm -rf /tmp/provision-scripts", cfg, bootstrap=step["bootstrap"], capture=True)
     return True
 
 
-def run_pipeline(steps_filter, cfg, force=False):
+def run_pipeline(steps_filter, cfg, force=False, verify=True):
     """Run a list of steps, automatically skipping completed/unchanged ones."""
     print("==> Checking remote provisioning state...")
     remote_state = fetch_remote_state(cfg)
@@ -553,7 +985,7 @@ def run_pipeline(steps_filter, cfg, force=False):
             skipped += 1
             continue
 
-        success = execute_step(step, cfg, force=force, remote_state=remote_state)
+        success = execute_step(step, cfg, force=force, remote_state=remote_state, verify=verify)
         if not success:
             print(f"\nABORTING pipeline due to failure in {step['id']}.")
             sys.exit(1)
@@ -569,22 +1001,29 @@ def main():
     subparsers = parser.add_subparsers(dest="command")
 
     subparsers.add_parser("status", help="Show current state of all provisioning steps")
+    subparsers.add_parser("verify", help="Run live E2E verification (services, Docker NAT, container DNS, external app HTTPS)")
 
     run_p = subparsers.add_parser("run", help="Run a specific step if pending/changed")
     run_p.add_argument("step_id", help="Step identifier (e.g. step-prompt, step-cis)")
     run_p.add_argument("--force", action="store_true", help="Force re-running even if unchanged")
+    run_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
 
     finish_p = subparsers.add_parser("finish-setup", help="Run pending post-bootstrap steps")
     finish_p.add_argument("--force", action="store_true", help="Force re-running all steps")
+    finish_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
 
     apply_p = subparsers.add_parser("apply", help="Run all pending/changed steps")
     apply_p.add_argument("--force", action="store_true", help="Force re-running all steps")
+    apply_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
 
     args = parser.parse_args()
     cfg = load_config()
 
     if not args.command or args.command == "status":
         show_status(cfg)
+    elif args.command == "verify":
+        ok, _ = verify_node_e2e(cfg, verbose=True)
+        sys.exit(0 if ok else 1)
     elif args.command == "run":
         target_step = next((s for s in ALL_STEPS if s["id"] == args.step_id), None)
         if not target_step:
@@ -593,10 +1032,16 @@ def main():
                 print(f"  - {s['id']}")
             sys.exit(1)
         remote_state = fetch_remote_state(cfg)
-        success = execute_step(target_step, cfg, force=args.force, remote_state=remote_state)
+        success = execute_step(
+            target_step,
+            cfg,
+            force=args.force,
+            remote_state=remote_state,
+            verify=not args.skip_verify,
+        )
         sys.exit(0 if success else 1)
     elif args.command in ("apply", "finish-setup"):
-        run_pipeline(lambda s: True, cfg, force=args.force)
+        run_pipeline(lambda s: True, cfg, force=args.force, verify=not args.skip_verify)
 
 
 if __name__ == "__main__":

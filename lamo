@@ -141,6 +141,7 @@ def load_base_config(allow_empty=False):
         "JOURNALD_MAX_USE_MB": "150",
         "DOCKER_LOG_MAX_SIZE": "10m",
         "DOCKER_LOG_MAX_FILES": "3",
+        "UPTIME_MONITOR": "false",
     }
 
     config_file = get_active_config_path()
@@ -709,6 +710,12 @@ def resolve_active_node(base_cfg, target_node_name=None):
 
     runtime_val = node_data.get("container_runtime", node_data.get("runtime", base_cfg.get("CONTAINER_RUNTIME", "docker")))
     cfg["CONTAINER_RUNTIME"] = str(runtime_val).lower()
+    if "uptime_monitor" in node_data:
+        cfg["UPTIME_MONITOR"] = "true" if bool(node_data["uptime_monitor"]) else "false"
+    elif "UPTIME_MONITOR" in node_data:
+        cfg["UPTIME_MONITOR"] = "true" if str(node_data["UPTIME_MONITOR"]).strip().lower() in ("1", "true", "yes", "on") else "false"
+    else:
+        cfg["UPTIME_MONITOR"] = "true" if str(base_cfg.get("UPTIME_MONITOR", "false")).strip().lower() in ("1", "true", "yes", "on") else "false"
     if node_data.get("ssh_key"):
         cfg["SSH_KEY"] = str(node_data["ssh_key"])
 
@@ -1359,6 +1366,9 @@ def cmd_node_settings(base_cfg, args):
     journald_mb_arg = getattr(args, "journald_max_use_mb", None)
     docker_log_size_arg = getattr(args, "docker_log_max_size", None)
     docker_log_files_arg = getattr(args, "docker_log_max_files", None)
+    uptime_monitor_arg = getattr(args, "uptime_monitor", None)
+    if not isinstance(uptime_monitor_arg, (str, bool)):
+        uptime_monitor_arg = None
     local_only = bool(getattr(args, "local_only", False))
 
     has_updates = any(
@@ -1376,10 +1386,12 @@ def cmd_node_settings(base_cfg, args):
             journald_mb_arg,
             docker_log_size_arg,
             docker_log_files_arg,
+            uptime_monitor_arg,
         )
     )
 
     if not has_updates:
+        uptime_on = str(cfg.get("UPTIME_MONITOR", "false")).strip().lower() in ("1", "true", "yes", "on")
         rows = [
             ["Node", f"{node_name}{' *' if is_default else ''}"],
             ["Host", str(cfg["SERVER_IP"])],
@@ -1388,6 +1400,7 @@ def cmd_node_settings(base_cfg, args):
             ["Admin User", str(cfg["ADMIN_USER"])],
             ["Bootstrap", f"{cfg.get('BOOTSTRAP_USER', 'root')}@{cfg['SERVER_IP']}:{cfg.get('BOOTSTRAP_PORT', '22')}"],
             ["Runtime", str(cfg.get("CONTAINER_RUNTIME", "docker"))],
+            ["Uptime Monitor", "enabled (every 5m -> Telegram)" if uptime_on else "disabled"],
             ["Audit Retention", f"{cfg.get('USER_AUDIT_RETENTION_DAYS', '7')} days"],
             ["Journald Max Use", f"{cfg.get('JOURNALD_MAX_USE_MB', '150')} MB"],
             ["Docker Log Limits", f"{cfg.get('DOCKER_LOG_MAX_SIZE', '10m')} x {cfg.get('DOCKER_LOG_MAX_FILES', '3')} files"],
@@ -1406,7 +1419,8 @@ def cmd_node_settings(base_cfg, args):
             print(r)
         print(f"{'-' * w}")
         print(f"{DIM}Update SSH port safely: ./lamo node settings --ssh-port 61420{RESET}")
-        print(f"{DIM}Switch SSH key safely:  ./lamo node settings --ssh-key ~/.ssh/id_ed25519 --replace-keys{RESET}\n")
+        print(f"{DIM}Switch SSH key safely:  ./lamo node settings --ssh-key ~/.ssh/id_ed25519 --replace-keys{RESET}")
+        print(f"{DIM}Toggle uptime watchdog: ./lamo node settings --uptime-monitor on|off{RESET}\n")
         return
 
     new_ssh_port = None
@@ -1444,6 +1458,20 @@ def cmd_node_settings(base_cfg, args):
         ok = migrate_node_ssh_key(cfg, ssh_key_arg, replace_existing=replace_keys)
         if not ok:
             sys.exit(1)
+
+    uptime_monitor_bool = None
+    if uptime_monitor_arg is not None:
+        raw_um = str(uptime_monitor_arg).strip().lower()
+        if raw_um in ("on", "true", "1", "yes"):
+            uptime_monitor_bool = True
+        elif raw_um in ("off", "false", "0", "no"):
+            uptime_monitor_bool = False
+        else:
+            print(f"{RED}ERROR: Invalid --uptime-monitor value '{uptime_monitor_arg}'. Use 'on' or 'off'.{RESET}", file=sys.stderr)
+            sys.exit(1)
+        if not local_only:
+            wd_sub = "enable" if uptime_monitor_bool else "disable"
+            run_ssh(cfg, f"sudo -u bover bover watchdog {wd_sub}")
 
     env_updates = {}
     changes = []
@@ -1507,6 +1535,12 @@ def cmd_node_settings(base_cfg, args):
         node_data["docker_log_max_files"] = str(docker_log_files_arg)
         env_updates["DOCKER_LOG_MAX_FILES"] = str(docker_log_files_arg)
         changes.append(f"docker_log_max_files: {docker_log_files_arg}")
+    if uptime_monitor_bool is not None:
+        old_um = "on" if str(cfg.get("UPTIME_MONITOR", "false")).strip().lower() in ("1", "true", "yes", "on") else "off"
+        new_um = "on" if uptime_monitor_bool else "off"
+        node_data["uptime_monitor"] = uptime_monitor_bool
+        env_updates["UPTIME_MONITOR"] = "true" if uptime_monitor_bool else "false"
+        changes.append(f"uptime_monitor: {old_um} -> {new_um}")
 
     reg["nodes"][node_name] = node_data
     save_nodes_registry(reg)
@@ -1946,6 +1980,7 @@ Examples:
         p.add_argument("--journald-max-use-mb", type=int, default=None, help="Update systemd journald max disk usage in MB")
         p.add_argument("--docker-log-max-size", default=None, help="Update Docker container log max file size")
         p.add_argument("--docker-log-max-files", default=None, help="Update Docker container log max rotated files")
+        p.add_argument("--uptime-monitor", dest="uptime_monitor", choices=["on", "off", "true", "false"], default=None, help="Enable or disable periodic 5-minute public HTTPS uptime watchdog (Telegram alerts)")
         p.add_argument("--local-only", action="store_true", help="Only update local inventory files (nodes.json/config.env) without migrating the live server")
 
     # 0. Top-level 'lamo setup' (First VPS Onboarding + Login + Automated Provisioning)

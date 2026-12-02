@@ -33,6 +33,8 @@ import socket
 import fcntl
 import signal
 import http.client
+import urllib.request
+import urllib.error
 import tempfile
 import tarfile
 import gzip
@@ -638,6 +640,38 @@ WantedBy=multi-user.target
 """
     Path("/etc/systemd/system/bover-boot-notify.service").write_text(boot_notify_service)
 
+    # 10. Opt-in HTTPS Uptime Watchdog timer (runs every 5 min; no-op unless enabled in .watchdog.json)
+    watchdog_service = """[Unit]
+Description=Bover Public HTTPS Uptime Watchdog
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bover
+Group=bover
+WorkingDirectory=/opt/apps
+ExecStart=/usr/local/bin/bover watchdog check
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/apps /var/run/docker.sock /tmp
+"""
+    watchdog_timer = """[Unit]
+Description=Run Bover Public HTTPS Uptime Watchdog every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+"""
+    Path("/etc/systemd/system/bover-watchdog.service").write_text(watchdog_service)
+    Path("/etc/systemd/system/bover-watchdog.timer").write_text(watchdog_timer)
+
     # Ensure 'bover' user has read-only 'adm' group access to /var/log/unattended-upgrades
     run_cmd("usermod -aG adm bover 2>/dev/null || true")
 
@@ -667,8 +701,9 @@ WantedBy=multi-user.target
     run_cmd("systemctl enable --now bover-backup.timer 2>/dev/null || true")
     run_cmd("systemctl enable --now bover-cron.timer 2>/dev/null || true")
     run_cmd("systemctl enable --now bover-audit.timer 2>/dev/null || true")
+    run_cmd("systemctl enable --now bover-watchdog.timer 2>/dev/null || true")
     run_cmd("systemctl enable bover-boot-notify.service 2>/dev/null || true")
-    print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer, bover-upgrades-notify.service, bover-boot-notify.service.")
+    print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer, bover-watchdog.timer, bover-upgrades-notify.service, bover-boot-notify.service.")
 
 
 def enable_app_systemd(name):
@@ -2072,6 +2107,7 @@ def remove_app(name, keep_data=False, force=False):
         conn.execute("DELETE FROM app_visits WHERE app = ?", (name,))
         conn.execute("DELETE FROM cron_executions WHERE app = ?", (name,))
         conn.execute("DELETE FROM cron_state WHERE app = ?", (name,))
+        conn.execute("DELETE FROM watchdog_state WHERE app = ?", (name,))
 
     # Telegram Alert
     hostname = socket.gethostname() or "server"
@@ -2354,6 +2390,21 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_app_audits_app_ts ON app_audits(app, timestamp DESC)")
+
+        # Public HTTPS uptime watchdog state (deduplicated DOWN / RECOVERY alerts)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS watchdog_state (
+                app TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                status TEXT NOT NULL,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_status_code INTEGER,
+                last_checked_at INTEGER NOT NULL,
+                down_since INTEGER,
+                alerted_down INTEGER NOT NULL DEFAULT 0
+            )
+        """)
 
 
 def record_deployment_start(app, commit_hash, commit_msg, slot, triggered_by, domain):
@@ -7320,6 +7371,265 @@ def cmd_system_notify_boot(wait_seconds: int = 0, force: bool = False):
 
 
 # ==============================================================================
+# 6c. OPT-IN PUBLIC HTTPS UPTIME WATCHDOG (DEDUPLICATED TELEGRAM ALERTS)
+# ==============================================================================
+
+def _get_watchdog_config_path():
+    return APPS_DIR / ".watchdog.json"
+
+
+def load_watchdog_config():
+    """Load uptime watchdog settings (disabled by default; toggleable via config settings)."""
+    cfg = {
+        "enabled": False,
+        "fail_threshold": 2,
+        "timeout": 10,
+    }
+    p = _get_watchdog_config_path()
+    if p.exists():
+        try:
+            data = json.loads(p.read_text())
+            if isinstance(data, dict):
+                cfg["enabled"] = bool(data.get("enabled", False))
+                cfg["fail_threshold"] = max(1, int(data.get("fail_threshold", 2)))
+                cfg["timeout"] = max(2, int(data.get("timeout", 10)))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_watchdog_config(cfg):
+    """Persist uptime watchdog settings atomically."""
+    p = _get_watchdog_config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({
+        "enabled": bool(cfg.get("enabled", False)),
+        "fail_threshold": max(1, int(cfg.get("fail_threshold", 2))),
+        "timeout": max(2, int(cfg.get("timeout", 10))),
+    }, indent=2) + "\n")
+    tmp.replace(p)
+
+
+def set_watchdog_enabled(enabled: bool):
+    """Enable or disable the periodic public HTTPS uptime watchdog."""
+    cfg = load_watchdog_config()
+    cfg["enabled"] = bool(enabled)
+    save_watchdog_config(cfg)
+    state_label = "ENABLED (checks every 5m)" if cfg["enabled"] else "DISABLED"
+    print(f"✓ Public HTTPS uptime watchdog is now {state_label} ({_get_watchdog_config_path()}).")
+    return cfg
+
+
+def _format_downtime_duration(seconds):
+    total = max(0, int(seconds or 0))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    if not parts:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def _probe_watchdog_url(url, health_path="/", timeout=10, retries=1):
+    """Probe public HTTPS endpoint via GET with a quick retry to avoid single-packet blips."""
+    last_code = None
+    last_err = ""
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers={"User-Agent": "bover-watchdog/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = getattr(resp, "status", 200)
+                if 200 <= code < 400:
+                    return True, code, ""
+                last_code = code
+                last_err = f"HTTP {code}"
+        except urllib.error.HTTPError as exc:
+            last_code = exc.code
+            if health_path == "/" and 200 <= exc.code < 500:
+                return True, exc.code, ""
+            last_err = f"HTTP {exc.code}"
+        except Exception as exc:
+            last_code = None
+            last_err = str(exc)
+        if attempt + 1 < attempts:
+            time.sleep(2)
+    return False, last_code, last_err
+
+
+def run_watchdog_check(force=False, now=None):
+    """
+    Check public HTTPS reachability of all deployed apps and emit deduplicated Telegram alerts.
+    No-op unless enabled in .watchdog.json (or force=True).
+    """
+    cfg = load_watchdog_config()
+    if not cfg.get("enabled") and not force:
+        return True, []
+
+    init_db()
+    ts = int(now if now is not None else time.time())
+    fail_threshold = cfg.get("fail_threshold", 2)
+    timeout = cfg.get("timeout", 10)
+    hostname = socket.gethostname() or "server"
+
+    gw_state = run_cmd(
+        f"docker inspect --format '{{{{.State.Status}}}}' {CADDY_CONTAINER} 2>/dev/null || true",
+        capture=True,
+        check=False,
+    ).strip()
+    gw_label = "🟢 running" if gw_state == "running" else f"🔴 {gw_state or 'stopped'}"
+
+    configs = get_all_app_configs()
+    active_apps = set()
+    results = []
+
+    with get_db() as conn:
+        for cfg_path in configs:
+            try:
+                data = json.loads(cfg_path.read_text())
+            except Exception:
+                continue
+            name = (data.get("name") or cfg_path.parent.name).strip()
+            domain = (data.get("domain") or "").strip()
+            if not name or not domain:
+                continue
+            active_apps.add(name)
+            health_path = (data.get("healthcheck") or "/").strip() or "/"
+            if not health_path.startswith("/"):
+                health_path = "/" + health_path
+            url = f"https://{domain}{health_path}"
+
+            ok, status_code, err = _probe_watchdog_url(url, health_path=health_path, timeout=timeout, retries=1)
+
+            row = conn.execute(
+                "SELECT status, consecutive_failures, down_since, alerted_down FROM watchdog_state WHERE app = ?",
+                (name,),
+            ).fetchone()
+            prev_fails = int(row[1]) if row else 0
+            prev_down_since = row[2] if row else None
+            prev_alerted = int(row[3]) if row else 0
+
+            if ok:
+                new_status = "UP"
+                new_fails = 0
+                new_down_since = None
+                new_alerted = 0
+                if prev_alerted:
+                    dur_str = _format_downtime_duration(ts - prev_down_since) if prev_down_since else "desconocida"
+                    alert_msg = (
+                        f"🟢 <b>ES BOVER · SERVICIO RECUPERADO</b>\n"
+                        f"<i>La aplicación vuelve a responder por HTTPS público</i>\n\n"
+                        f"🖥️  <b>Nodo:</b> <code>{html.escape(hostname)}</code>\n"
+                        f"📦 <b>App:</b> <code>{html.escape(name)}</code>\n"
+                        f"🌐 <b>URL:</b> <code>{html.escape(url)}</code>\n"
+                        f"✅ <b>Respuesta:</b> <code>HTTP {status_code}</code>\n"
+                        f"⏱️ <b>Duración de la caída:</b> <code>{html.escape(dur_str)}</code>\n\n"
+                        f"<i>Es Bover Guardian :: Uptime Watchdog</i>"
+                    )
+                    send_telegram(alert_msg)
+            else:
+                new_fails = prev_fails + 1
+                new_status = "DOWN" if new_fails >= fail_threshold else "DEGRADED"
+                new_down_since = prev_down_since or ts
+                new_alerted = prev_alerted
+                if new_fails >= fail_threshold and not prev_alerted:
+                    alert_msg = (
+                        f"🔴 <b>ES BOVER · SERVICIO CAÍDO</b>\n"
+                        f"<i>No responde el endpoint HTTPS público tras {new_fails} comprobaciones consecutivas</i>\n\n"
+                        f"🖥️  <b>Nodo:</b> <code>{html.escape(hostname)}</code>\n"
+                        f"📦 <b>App:</b> <code>{html.escape(name)}</code>\n"
+                        f"🌐 <b>URL:</b> <code>{html.escape(url)}</code>\n"
+                        f"❌ <b>Error:</b> <code>{html.escape(err or 'unknown error')}</code>\n"
+                        f"🚪 <b>Gateway Caddy:</b> {gw_label}\n\n"
+                        f"<blockquote>🛠️ <b>Diagnóstico rápido:</b> ejecuta <code>./lamo node verify</code> desde tu equipo para revisar Docker NAT/DNAT, DNS y Caddy.</blockquote>\n\n"
+                        f"<i>Es Bover Guardian :: Uptime Watchdog</i>"
+                    )
+                    if send_telegram(alert_msg):
+                        new_alerted = 1
+
+            conn.execute(
+                """
+                INSERT INTO watchdog_state (
+                    app, url, status, consecutive_failures, last_error,
+                    last_status_code, last_checked_at, down_since, alerted_down
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(app) DO UPDATE SET
+                    url = excluded.url,
+                    status = excluded.status,
+                    consecutive_failures = excluded.consecutive_failures,
+                    last_error = excluded.last_error,
+                    last_status_code = excluded.last_status_code,
+                    last_checked_at = excluded.last_checked_at,
+                    down_since = excluded.down_since,
+                    alerted_down = excluded.alerted_down
+                """,
+                (name, url, new_status, new_fails, err, status_code, ts, new_down_since, new_alerted),
+            )
+            results.append({
+                "app": name,
+                "url": url,
+                "ok": ok,
+                "status": new_status,
+                "status_code": status_code,
+                "error": err,
+                "consecutive_failures": new_fails,
+            })
+
+        # Clean up stale apps removed from disk
+        existing = [r[0] for r in conn.execute("SELECT app FROM watchdog_state").fetchall()]
+        for stale in existing:
+            if stale not in active_apps:
+                conn.execute("DELETE FROM watchdog_state WHERE app = ?", (stale,))
+
+    all_ok = all(r["ok"] for r in results)
+    for r in results:
+        icon = "✓" if r["ok"] else "✗"
+        detail = f"HTTP {r['status_code']}" if r["ok"] else f"{r['error']} (fails={r['consecutive_failures']})"
+        print(f"  [{icon}] {r['app']:<16} {r['url']} -> {detail}")
+    return all_ok, results
+
+
+def show_watchdog_status():
+    """Display uptime watchdog enabled status and per-app last check state."""
+    cfg = load_watchdog_config()
+    init_db()
+    state_str = "ENABLED (every 5m)" if cfg.get("enabled") else "DISABLED"
+    print(f"\n==========================================================================")
+    print(f" BOVER :: Public HTTPS Uptime Watchdog [{state_str}]")
+    print(f"==========================================================================")
+    print(f" Threshold: {cfg.get('fail_threshold', 2)} consecutive failures | Timeout: {cfg.get('timeout', 10)}s")
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT app, url, status, consecutive_failures, last_status_code, last_error, last_checked_at FROM watchdog_state ORDER BY app"
+        ).fetchall()
+    if not rows:
+        print(" No watchdog checks recorded yet.")
+    else:
+        print("-" * 74)
+        print(f"{'APP':<14} {'STATUS':<10} {'CODE':<6} {'FAILS':<6} {'LAST CHECK':<20} URL")
+        print("-" * 74)
+        for app, url, status, fails, code, err, checked_at in rows:
+            ts_str = datetime.fromtimestamp(checked_at).strftime("%Y-%m-%d %H:%M:%S") if checked_at else "-"
+            code_str = str(code) if code is not None else "-"
+            print(f"{app:<14} {status:<10} {code_str:<6} {fails:<6} {ts_str:<20} {url}")
+            if err:
+                print(f"   └── Last error: {err}")
+    print("=" * 74 + "\n")
+
+
+# ==============================================================================
 # 7. MAIN CLI ENTRYPOINT
 # ==============================================================================
 
@@ -7506,6 +7816,15 @@ def main():
     sys_boot_p = sys_sub.add_parser("notify-boot", help="Send Telegram notification after server boot/reboot")
     sys_boot_p.add_argument("--wait", type=int, default=0, help="Seconds to wait before probing services and notifying")
     sys_boot_p.add_argument("--force", action="store_true", help="Send notification even if already reported for this boot")
+
+    # watchdog
+    wd_p = subparsers.add_parser("watchdog", help="Manage opt-in public HTTPS uptime watchdog & Telegram alerts")
+    wd_sub = wd_p.add_subparsers(dest="watchdog_action", help="Watchdog action")
+    wd_sub.add_parser("status", help="Show watchdog config and last check status for all apps")
+    wd_sub.add_parser("enable", help="Enable periodic 5-minute public HTTPS uptime monitoring")
+    wd_sub.add_parser("disable", help="Disable periodic public HTTPS uptime monitoring")
+    wd_chk_p = wd_sub.add_parser("check", help="Run a public HTTPS uptime check now")
+    wd_chk_p.add_argument("--force", action="store_true", help="Run check even if watchdog is currently disabled")
 
     # utility commands
     subparsers.add_parser("sample", help="Internal: record point-in-time container metrics to SQLite")
@@ -7753,6 +8072,19 @@ def main():
             cmd_system_notify_boot(wait_seconds=getattr(args, "wait", 0), force=getattr(args, "force", False))
         else:
             sys_p.print_help()
+    elif args.command == "watchdog":
+        wd_act = getattr(args, "watchdog_action", None)
+        if wd_act in (None, "status"):
+            show_watchdog_status()
+        elif wd_act == "enable":
+            set_watchdog_enabled(True)
+        elif wd_act == "disable":
+            set_watchdog_enabled(False)
+        elif wd_act == "check":
+            ok, _ = run_watchdog_check(force=getattr(args, "force", False))
+            sys.exit(0 if ok else 1)
+        else:
+            wd_p.print_help()
 
 
 if __name__ == "__main__":

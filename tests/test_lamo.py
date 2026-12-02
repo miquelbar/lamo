@@ -583,6 +583,44 @@ class TestLamoArgparse(unittest.TestCase):
                 self.assertEqual(cm.exception.code, rc)
                 mock_verify.assert_called_once_with(base_cfg)
 
+    def test_node_settings_uptime_monitor_toggle_and_live_sync(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            nodes_file = tmp / "nodes.json"
+            config_file = tmp / "config.env"
+            nodes_file.write_text(json.dumps({
+                "default": "node-alpha",
+                "nodes": {
+                    "node-alpha": {
+                        "name": "node-alpha",
+                        "host": "192.0.2.10",
+                        "port": 2245,
+                        "user": "testadmin",
+                    }
+                },
+            }))
+            config_file.write_text('SERVER_IP="192.0.2.10"\nSSH_PORT="2245"\nADMIN_USER="testadmin"\n')
+
+            with patch.object(lamo_mod, "get_active_nodes_path", return_value=nodes_file), \
+                 patch.object(lamo_mod, "get_active_config_path", return_value=config_file), \
+                 patch.object(lamo_mod, "run_ssh") as mock_ssh:
+                with patch("sys.argv", ["lamo", "node", "settings", "--uptime-monitor", "on"]):
+                    lamo_mod.main()
+                mock_ssh.assert_called_once()
+                self.assertEqual(mock_ssh.call_args[0][1], "sudo -u bover bover watchdog enable")
+                saved_nodes = json.loads(nodes_file.read_text())
+                self.assertTrue(saved_nodes["nodes"]["node-alpha"]["uptime_monitor"])
+                self.assertIn('UPTIME_MONITOR="true"', config_file.read_text())
+
+                mock_ssh.reset_mock()
+                with patch("sys.argv", ["lamo", "node", "settings", "--uptime-monitor", "off"]):
+                    lamo_mod.main()
+                mock_ssh.assert_called_once()
+                self.assertEqual(mock_ssh.call_args[0][1], "sudo -u bover bover watchdog disable")
+                saved_nodes = json.loads(nodes_file.read_text())
+                self.assertFalse(saved_nodes["nodes"]["node-alpha"]["uptime_monitor"])
+                self.assertIn('UPTIME_MONITOR="false"', config_file.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

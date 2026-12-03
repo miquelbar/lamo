@@ -358,7 +358,7 @@ PORTS=({ports_str})
 UPDATE_F2B={f2b_flag}
 
 USER_KEYS="/home/${{ADMIN_USER}}/.ssh/authorized_keys"
-if [[ ! -s "${{USER_KEYS}}" ]] || ! grep -qE "^(ssh-rsa|ssh-ed25519|ecdsa-)" "${{USER_KEYS}}"; then
+if [[ ! -s "${{USER_KEYS}}" ]] || ! grep -qE "^(ssh-rsa|ssh-ed25519|ssh-mldsa44-ed25519|ecdsa-)" "${{USER_KEYS}}"; then
     echo "ERROR: Valid SSH authorized_keys not found for ${{ADMIN_USER}} (${{USER_KEYS}}). Aborting." >&2
     exit 1
 fi
@@ -579,7 +579,7 @@ def migrate_node_ssh_port(cfg, new_port: int) -> bool:
 def migrate_node_ssh_key(cfg, new_key_spec: str, replace_existing: bool = False) -> bool:
     """
     Safely authorize (and optionally switch exclusively to) a chosen local SSH key
-    (Ed25519, RSA, ECDSA...) using a zero-lockout 2-phase verification flow.
+    (Ed25519, ML-DSA-44/Ed25519, RSA, ECDSA) after verifying login with it.
     """
     priv_path, pub_path = resolve_ssh_key_paths(new_key_spec)
     if not pub_path.exists() or pub_path.stat().st_size == 0:
@@ -590,7 +590,7 @@ def migrate_node_ssh_key(cfg, new_key_spec: str, replace_existing: bool = False)
         return False
 
     pub_content = pub_path.read_text().strip()
-    if not re.match(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+)\s+\S+", pub_content):
+    if not re.match(r"^(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+)\s+\S+", pub_content):
         print(f"{RED}✗ File does not contain a valid OpenSSH public key: {pub_path}{RESET}")
         return False
 

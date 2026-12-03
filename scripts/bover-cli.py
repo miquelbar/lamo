@@ -1100,6 +1100,43 @@ def is_deploy_locked(name: str) -> bool:
         return False
 
 
+@contextmanager
+def gateway_lock(*, exclusive=False, wait=False):
+    """Share the gateway during app deploys, or reserve it for gateway maintenance."""
+    lock_file = APPS_DIR / ".bover-gateway.lock"
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o660)
+    try:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                yield False
+                return
+            print("==> Waiting for the gateway to become available...")
+            fcntl.flock(fd, mode)
+
+        if exclusive:
+            journal = next(APPS_DIR.glob("*/.bover-deploy-journal.json"), None)
+            if journal is not None:
+                print(f"==> Gateway maintenance deferred until '{journal.parent.name}' finishes its interrupted deployment.")
+                yield False
+                return
+
+        yield True
+    finally:
+        os.close(fd)
+
+
+def reload_gateway():
+    """Run an operator-requested reload after any active deployment has finished."""
+    with gateway_lock(exclusive=True, wait=True) as acquired:
+        if not acquired:
+            return False
+        reload_caddy()
+        return True
+
+
 def _is_interrupted_by_shutdown(exc: Exception) -> bool:
     """Detect whether a command failure was caused by OS reboot/shutdown or SIGTERM rather than a build/code error."""
     if isinstance(exc, subprocess.CalledProcessError):
@@ -1301,6 +1338,15 @@ def dependency_deploy_allowed(app_dir, window, deployed, candidate):
 
 
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):
+    """Wait for Caddy maintenance, or let the next automatic poll retry."""
+    with gateway_lock(wait=triggered_by != "autodeploy") as acquired:
+        if not acquired:
+            print(f"==> Deployment for '{name}' deferred while the gateway is under maintenance.")
+            return None
+        return _deploy_app(name, no_pull, triggered_by, resume, requested_commit)
+
+
+def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
     """
     Execute a full Zero-Downtime Blue/Green deployment with crash-recoverable checkpoints:
     1. [git_sync]       Git pull (if configured)
@@ -8050,7 +8096,8 @@ def main():
     elif args.command == "node-stats":
         show_node_stats()
     elif args.command == "reload":
-        reload_caddy()
+        if not reload_gateway():
+            sys.exit(1)
     elif args.command == "caddy":
         act = getattr(args, "action", "status")
         if act == "status":
@@ -8058,7 +8105,8 @@ def main():
         elif act == "stats":
             show_caddy_stats()
         elif act == "reload":
-            reload_caddy()
+            if not reload_gateway():
+                sys.exit(1)
         elif act == "logs":
             tail_logs("gateway", follow=True)
     elif args.command == "audit":

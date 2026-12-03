@@ -326,6 +326,22 @@ SWAP_SIZE_GB="2"
             self.assertEqual(mock_probe.call_count, 2)  # verify after append + verify after replace
             self.assertEqual(mock_probe.call_args[1]["identity_file"], str(priv_file))
 
+    def test_migrate_hybrid_ssh_key_alongside_existing_keys(self):
+        private_key = self.test_path / "id_mldsa44_ed25519"
+        private_key.write_text("PRIVATE KEY CONTENT\n")
+        public_key = "ssh-mldsa44-ed25519 AAAATestKeyMaterial user@host"
+        private_key.with_suffix(".pub").write_text(public_key + "\n")
+        cfg = {"SERVER_IP": "192.0.2.10", "ADMIN_USER": "testadmin", "SSH_PORT": "61420"}
+
+        with patch.object(lamo_mod, "close_ssh_mux"), \
+             patch.object(lamo_mod, "probe_ssh_port", return_value=True) as mock_probe, \
+             patch.object(lamo_mod, "_run_remote_sudo_script", return_value=MagicMock(returncode=0)) as mock_sudo:
+            self.assertTrue(lamo_mod.migrate_node_ssh_key(cfg, str(private_key)))
+            mock_sudo.assert_called_once()
+            self.assertIn(public_key, mock_sudo.call_args.args[3])
+            mock_probe.assert_called_once()
+            self.assertEqual(mock_probe.call_args.kwargs["identity_file"], str(private_key))
+
 
 class TestLamoArgparse(unittest.TestCase):
     def test_parser_subcommands(self):

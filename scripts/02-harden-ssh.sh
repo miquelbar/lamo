@@ -19,7 +19,7 @@ if [[ ! -s "${USER_KEYS}" ]]; then
     exit 1
 fi
 
-if ! grep -qE "^(ssh-rsa|ssh-ed25519|ecdsa-)" "${USER_KEYS}"; then
+if ! grep -qE "^(ssh-rsa|ssh-ed25519|ssh-mldsa44-ed25519|ecdsa-)" "${USER_KEYS}"; then
     echo "ERROR: No valid public key found in ${USER_KEYS}!"
     echo "ABORTING SSH hardening to prevent accidental lockout."
     exit 1

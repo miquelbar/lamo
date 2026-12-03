@@ -13,8 +13,10 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch, MagicMock
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -933,6 +935,49 @@ class TestBoverCronScheduler(unittest.TestCase):
             self.assertEqual(len(res3), 1)
             self.assertEqual(mock_exec.call_count, 2)
             self.assertEqual(mock_exec.call_args[0][2], "catchup")
+
+
+class TestGatewayMaintenanceLock(unittest.TestCase):
+    def test_gateway_maintenance_waits_for_deploys_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bover_mod, "APPS_DIR", Path(tmp)):
+            with bover_mod.gateway_lock() as demo-api, bover_mod.gateway_lock() as demo-worker:
+                self.assertTrue(demo-api and demo-worker)
+                with bover_mod.gateway_lock(exclusive=True) as maintenance:
+                    self.assertFalse(maintenance)
+
+            bover_mod.save_deploy_journal("demo-api", {"phase": "switch_traffic"})
+            with bover_mod.gateway_lock(exclusive=True) as maintenance:
+                self.assertFalse(maintenance)
+
+            bover_mod.clear_deploy_journal("demo-api")
+            with bover_mod.gateway_lock(exclusive=True) as maintenance:
+                self.assertTrue(maintenance)
+
+    def test_auto_deploy_retries_and_manual_deploy_waits(self):
+        waiting = Event()
+        real_flock = bover_mod.fcntl.flock
+
+        def watch_flock(fd, mode):
+            if mode == bover_mod.fcntl.LOCK_SH:
+                waiting.set()
+            return real_flock(fd, mode)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(bover_mod, "APPS_DIR", Path(tmp)), \
+             patch.object(bover_mod.fcntl, "flock", side_effect=watch_flock), \
+             patch.object(bover_mod, "_deploy_app", return_value=True) as deploy, \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            with bover_mod.gateway_lock(exclusive=True) as maintenance:
+                self.assertTrue(maintenance)
+                self.assertIsNone(bover_mod.deploy_app("demo-api", triggered_by="autodeploy"))
+                manual = pool.submit(bover_mod.deploy_app, "demo-worker", resume=True)
+                self.assertTrue(waiting.wait(timeout=3))
+                deploy.assert_not_called()
+
+            self.assertTrue(manual.result(timeout=3))
+            deploy.assert_called_once_with("demo-worker", False, "cli", True, None)
+            self.assertTrue(bover_mod.deploy_app("demo-api", triggered_by="autodeploy"))
+            deploy.assert_called_with("demo-api", False, "autodeploy", False, None)
 
 
 class TestGitSyncDeployment(unittest.TestCase):

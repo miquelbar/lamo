@@ -39,6 +39,24 @@ class TestBoverCaddyGeneration(unittest.TestCase):
         with self.assertRaises(ValueError):
             bover_mod.generate_caddy_rule("demo", "demo.example", 8000, "demo-blue", access_log_skip_paths=["/bad\npath"])
 
+    def test_cloudflare_client_header_requires_a_proxy_address_match(self):
+        cidrs = ["173.245.48.0/20", "2400:cb00::/32"]
+        rule = bover_mod.generate_caddy_rule(
+            "demo", "demo.example", 8000, "demo-blue", cloudflare_proxy_cidrs=cidrs)
+        self.assertIn("@cloudflare remote_ip " + " ".join(cidrs), rule)
+        self.assertIn("handle @cloudflare {", rule)
+        self.assertEqual(rule.count("header_up X-Real-IP {http.request.header.CF-Connecting-IP}"), 1)
+        self.assertIn("header_up X-Real-IP {remote_host}", rule.split("    handle {", 1)[1])
+        with self.assertRaises(ValueError):
+            bover_mod.generate_caddy_rule("demo", "demo.example", 8000, "demo-blue",
+                                         cloudflare_proxy_cidrs=["173.245.48.0/20\nrespond 200"])
+
+    def test_can_keep_security_headers_set_by_the_application(self):
+        rule = bover_mod.generate_caddy_rule(
+            "demo", "demo.example", 8000, "demo-blue", preserve_upstream_security_headers=True)
+        self.assertIn("import tls-security", rule)
+        self.assertNotIn("import security-headers", rule)
+
     def test_proxy_trust_uses_only_caddy_addresses_without_network_mask(self):
         network = {"Containers": {
             "app": {"Name": "demo-blue", "IPv4Address": "172.18.0.3/16"},
@@ -75,6 +93,63 @@ class TestBoverCaddyGeneration(unittest.TestCase):
         # 5. Check Server footprint removal headers
         self.assertIn("header_down -Server", rule)
         self.assertIn("header_down -X-Powered-By", rule)
+
+    def test_wildcard_tls_uses_manifest_credential_reference(self):
+        tls = {"wildcard": True, "provider": "cloudflare", "secret": "demo-dns"}
+        rule = bover_mod.generate_caddy_rule(
+            "demo", "example.com", 8080, "demo-blue", wildcard_tls=tls,
+        )
+        self.assertIn("example.com, *.example.com {", rule)
+        self.assertIn("dns cloudflare {env.BOVER_DNS_DEMO_DNS}", rule)
+        self.assertNotIn("import tls-security", rule)
+        disabled = bover_mod.generate_caddy_rule(
+            "demo", "example.com", 8080, "demo-blue",
+            wildcard_tls={**tls, "wildcard": False},
+        )
+        self.assertNotIn("*.example.com", disabled)
+        self.assertIn("import tls-security", disabled)
+
+    def test_wildcard_tls_rejects_unsupported_provider_or_path(self):
+        tls = {"wildcard": True, "provider": "cloudflare", "secret": "demo-dns"}
+        for invalid in (
+            {**tls, "provider": "unknown"},
+            {**tls, "secret": "../another-secret"},
+            {**tls, "secret": None},
+        ):
+            with self.subTest(config=invalid), self.assertRaises(ValueError):
+                bover_mod.caddy_wildcard_config(invalid, "example.com")
+
+    def test_managed_secret_mounts_are_scoped_and_read_only(self):
+        self.assertEqual(
+            bover_mod.resolve_secret_mounts({"mounted_secrets": ["keyring"]}, Path("/opt/apps/demo")),
+            ["/run/bover/credentials/demo/keyring:/run/secrets/keyring:ro"],
+        )
+        with self.assertRaises(ValueError):
+            bover_mod.resolve_secret_mounts({"mounted_secrets": ["../keyring"]}, Path("/opt/apps/demo"))
+        with self.assertRaises(ValueError):
+            bover_mod.resolve_secret_mounts({"mounted_secrets": ["keyring"]}, Path("/opt/apps/gateway"))
+
+    def test_wildcard_dns_leaves_existing_records_untouched(self):
+        manifest = {"domain": "example.com", "wildcard_tls": {
+            "provider": "cloudflare", "secret": "demo-dns",
+        }}
+        zone = {"name": "example.com", "id": "a" * 32}
+        record = {"type": "CNAME", "name": "*.example.com", "content": "example.com", "proxied": True}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            credential = Path(temp_dir) / "token"
+            credential.write_bytes(b"a" * 40)
+            with patch.object(bover_mod, "load_app_config", return_value=manifest), patch.object(
+                bover_mod, "managed_secret_path", return_value=credential,
+            ), patch.object(bover_mod, "cloudflare_dns_request", side_effect=[
+                [zone], [], record, [zone], [record], [zone], [{**record, "content": "other.example.com"}],
+            ]) as request:
+                bover_mod.apply_wildcard_dns("demo")
+                bover_mod.apply_wildcard_dns("demo")
+                with self.assertRaisesRegex(ValueError, "conflicting wildcard"):
+                    bover_mod.apply_wildcard_dns("demo")
+            writes = [call for call in request.call_args_list if call.args[1] == "POST"]
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0].kwargs["payload"], {**record, "ttl": 1})
 
     def test_generate_caddy_rule_with_redirects(self):
         rule = bover_mod.generate_caddy_rule(

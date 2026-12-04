@@ -29,6 +29,36 @@ bover_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bover_mod)
 
 
+class TestAppSourceConfiguration(unittest.TestCase):
+    def test_attaching_repository_preserves_runtime_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            settings = {
+                "name": "demo", "domain": "demo.example", "port": 8090,
+                "wildcard_tls": {"provider": "dns"}, "mounted_secrets": [{"name": "keyring"}],
+            }
+            with patch.object(bover_mod, "APPS_DIR", apps):
+                bover_mod.save_app_config("demo", settings)
+                with patch.object(bover_mod, "setup_deploy_key_for_repo") as key, patch.object(bover_mod, "run_cmd") as git:
+                    bover_mod.update_app_source("demo", "git@github.com:sample/demo.git", "main", "dockerfile", True)
+                    key.assert_called_once_with("git@github.com:sample/demo.git", "demo")
+                    git.assert_called_once_with("git ls-remote --exit-code git@github.com-demo:sample/demo.git refs/heads/main", capture=True)
+                loaded = bover_mod.load_app_config("demo")
+            self.assertEqual({key: loaded[key] for key in settings}, settings)
+            self.assertEqual(loaded["builder"], "dockerfile")
+            self.assertTrue(loaded["auto_deploy"])
+
+    def test_repository_access_failure_leaves_existing_configuration_intact(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(bover_mod, "APPS_DIR", Path(temp)):
+                path = bover_mod.save_app_config("demo", {"name": "demo", "auto_deploy": False})
+                before = path.read_bytes()
+                with patch.object(bover_mod, "setup_deploy_key_for_repo", side_effect=SystemExit(1)):
+                    with self.assertRaises(SystemExit):
+                        bover_mod.update_app_source("demo", "git@github.com:sample/demo.git", "main", "dockerfile", True)
+                self.assertEqual(path.read_bytes(), before)
+
+
 class TestBoverCaddyGeneration(unittest.TestCase):
     def test_access_logs_can_exclude_credential_paths(self):
         paths = ["/app/sync/*", "/api/company-configs/*"]

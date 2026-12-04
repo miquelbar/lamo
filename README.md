@@ -381,6 +381,14 @@ Each application lives in `/opt/apps/<name>/` with an `app.json` file:
 ```
 
 ### C. Continuous Deployment via Git Polling
+To connect an application already running on the node to a repository, preserving its routes, storage and mounted credentials:
+
+```bash
+./lamo -n my-node app config my-app --repo git@github.com:owner/repository.git --branch main --builder dockerfile --auto-deploy
+```
+
+If GitHub rejects the node's dedicated key, register the displayed public key as a read-only deploy key and repeat the command. The automatic poller builds on the node and switches traffic after the healthcheck.
+
 When `"auto_deploy": true` is enabled, the `bover-autodeploy.timer` systemd service checks GitHub every 60 seconds using `git ls-remote` (lightweight, under 1 second). When a new commit is detected on `master`, it executes an automated Blue/Green deployment without manual intervention.
 
 If Git reports a local permission error inside `.git`, Bover uses its scoped helper to restore group access to app-owned Git directories and `FETCH_HEAD`, then retries synchronization once. CI reproduces these failures using separate Linux users and a real Git repository. Run the same harness with `sudo bash tests/git-permission-recovery.sh` on a disposable Linux host with Git, Python, and sudo.

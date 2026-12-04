@@ -1950,6 +1950,7 @@ networks:
                     app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
                     vol_arg = (" " + " ".join(f"-v {v}" for v in app_vols)) if app_vols else ""
                     run_cmd(f"docker rm -f {target_container} 2>/dev/null || true")
+                    override_file.unlink(missing_ok=True)
                     bover_gid = get_bover_gid()
                     run_cmd(
                         f"docker run -d --name {target_container} --network {DOCKER_NETWORK} "
@@ -4785,6 +4786,39 @@ def wizard_add_app(repo_url):
         cpu=cpu,
         memory=memory,
     )
+
+
+def update_app_source(name, repo=None, branch=None, builder=None, auto_deploy=None):
+    """Update an existing application's source without replacing its runtime settings."""
+    cfg = load_app_config(validate_app_name(name))
+    if not cfg:
+        raise ValueError(f"Unknown application: {name}")
+    if repo is not None and not re.fullmatch(r"git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git", repo):
+        raise ValueError("Use a GitHub SSH repository URL ending in .git")
+    branch = branch if branch is not None else cfg.get("branch", "main")
+    ref = f"refs/heads/{branch}"
+    if subprocess.run(["git", "check-ref-format", ref]).returncode != 0:
+        raise ValueError("Invalid Git branch")
+
+    if repo is not None:
+        remote = repo.replace("github.com:", f"github.com-{name}:")
+        app_dir = cfg["_app_dir"]
+        if (app_dir / ".git").exists():
+            origin = run_cmd("git remote get-url origin", capture=True, cwd=app_dir)
+            if origin not in (repo, remote):
+                raise ValueError("The managed checkout already has a different origin")
+        setup_deploy_key_for_repo(repo, name)
+        run_cmd(shlex.join(["git", "ls-remote", "--exit-code", remote, ref]), capture=True)
+        cfg["repo"] = remote
+
+    if auto_deploy is True and not cfg.get("repo"):
+        raise ValueError("Attach a repository before enabling automatic deployment")
+    cfg["branch"] = branch
+    if builder is not None:
+        cfg["builder"] = builder
+    if auto_deploy is not None:
+        cfg["auto_deploy"] = auto_deploy
+    save_app_config(name, cfg)
 
 
 def add_app(name: str, domain: str, port: int, repo: Optional[str] = None, branch: str = "master", healthcheck: str = "/", auto_deploy: bool = False, keep_versions: int = 3, cpu: float = 0.5, memory: str = "512m", app_type: str = "auto", redirects: Optional[Union[str, List[str]]] = None, data_dir: Optional[str] = None):
@@ -8205,6 +8239,10 @@ def main():
     cfg_p.add_argument("app", help="Application name")
     cfg_p.add_argument("--json", action="store_true", help="Output raw JSON configuration")
     cfg_p.add_argument("--show-secrets", action="store_true", help="Display unmasked environment secrets")
+    cfg_p.add_argument("--repo", help="Attach an existing application to a GitHub SSH repository")
+    cfg_p.add_argument("--branch", help="Git branch to deploy")
+    cfg_p.add_argument("--builder", choices=("auto", "dockerfile"), help="Select the deployment builder")
+    cfg_p.add_argument("--auto-deploy", action=argparse.BooleanOptionalAction, help="Enable or disable automatic deployment")
     subparsers.add_parser("node-stats", help="Display host node system telemetry and metrics")
     subparsers.add_parser("reload", help="Reload Caddy configuration with 0 downtime")
     caddy_p = subparsers.add_parser("caddy", help="Manage central Caddy reverse proxy gateway")
@@ -8444,6 +8482,11 @@ def main():
         else:
             list_apps()
     elif args.command == "config":
+        if any(value is not None for value in (args.repo, args.branch, args.builder, args.auto_deploy)):
+            try:
+                update_app_source(args.app, args.repo, args.branch, args.builder, args.auto_deploy)
+            except (ValueError, subprocess.CalledProcessError) as exc:
+                cfg_p.error(str(exc))
         show_app_config(args.app, as_json=args.json, show_secrets=args.show_secrets)
     elif args.command == "node-stats":
         show_node_stats()

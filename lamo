@@ -1792,7 +1792,16 @@ def cmd_app_action(base_cfg, args):
         name = validate_app_name(getattr(args, "name", None) or getattr(args, "app", None))
         json_f = "--json" if getattr(args, "json", False) else ""
         sec_f = "--show-secrets" if getattr(args, "show_secrets", False) else ""
-        run_ssh(cfg, f"sudo -u bover bover config {shlex.quote(name)} {json_f} {sec_f}".strip())
+        command = ["sudo", "-u", "bover", "bover", "config", name]
+        command.extend(flag for flag in (json_f, sec_f) if flag)
+        for option in ("repo", "branch", "builder"):
+            value = getattr(args, option, None)
+            if value is not None:
+                command.extend((f"--{option}", value))
+        automatic = getattr(args, "auto_deploy", None)
+        if automatic is not None:
+            command.append("--auto-deploy" if automatic else "--no-auto-deploy")
+        run_ssh(cfg, shlex.join(command))
     elif action == "env":
         app = validate_app_name(args.app)
         cmd_parts = [f"sudo -u bover bover env {shlex.quote(app)}"]
@@ -2164,6 +2173,10 @@ Examples:
     acfg_p.add_argument("name", help="Application name")
     acfg_p.add_argument("--json", action="store_true", help="Output raw JSON configuration")
     acfg_p.add_argument("--show-secrets", action="store_true", help="Display unmasked environment secrets")
+    acfg_p.add_argument("--repo", help="Attach an existing application to a GitHub SSH repository")
+    acfg_p.add_argument("--branch", help="Git branch to deploy")
+    acfg_p.add_argument("--builder", choices=("auto", "dockerfile"), help="Select the deployment builder")
+    acfg_p.add_argument("--auto-deploy", action=argparse.BooleanOptionalAction, help="Enable or disable automatic deployment")
 
     def _register_cron_subparsers(cron_parser):
         c_sub = cron_parser.add_subparsers(dest="cron_action", help="Cron action")

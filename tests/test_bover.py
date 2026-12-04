@@ -1255,6 +1255,29 @@ class TestGitSyncDeployment(unittest.TestCase):
             config = subprocess.check_output(["git", "config", "--get", "core.sharedRepository"], cwd=checkout, text=True)
             self.assertEqual(config.strip(), "group")
 
+    def test_git_sync_handles_new_sha256_and_recovers_an_empty_sha1_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            upstream = root / "upstream"
+            subprocess.run(["git", "init", "-q", "--object-format=sha256", "-b", "main", str(upstream)], check=True)
+            subprocess.run([
+                "git", "-c", "user.name=Bover Test", "-c", "user.email=bover@example.test",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Initial",
+            ], cwd=upstream, check=True)
+            for name in ("new", "incomplete"):
+                with self.subTest(checkout=name):
+                    checkout = root / name
+                    checkout.mkdir()
+                    (checkout / "existing-runtime-file").write_text("keep")
+                    if name == "incomplete":
+                        subprocess.run(["git", "init", "-q", "--object-format=sha1"], cwd=checkout, check=True)
+                        subprocess.run(["git", "remote", "add", "origin", str(upstream)], cwd=checkout, check=True)
+                    commit, _ = bover_mod.git_sync(checkout, str(upstream), "main")
+                    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=upstream, text=True).strip()
+                    self.assertTrue(source.startswith(commit))
+                    self.assertEqual((checkout / "existing-runtime-file").read_text(), "keep")
+
+
 
 class TestBoverPermissionAndIsolationRegression(unittest.TestCase):
     """

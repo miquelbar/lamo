@@ -29,6 +29,23 @@ bover_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bover_mod)
 
 
+class TestAppEnvironment(unittest.TestCase):
+    def test_atomically_updates_read_only_existing_environment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            app_dir = apps / "demo"
+            app_dir.mkdir()
+            env = app_dir / ".env"
+            env.write_text("KEEP=original\n")
+            env.chmod(0o400)
+            with patch.object(bover_mod, "APPS_DIR", apps):
+                bover_mod.manage_env("demo", set_vars=["KEY_FILE=/run/secrets/key"])
+            self.assertIn("KEEP=original", env.read_text())
+            self.assertIn("KEY_FILE=/run/secrets/key", env.read_text())
+            self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o640)
+            self.assertEqual(list(app_dir.iterdir()), [env])
+
+
 class TestAppSourceConfiguration(unittest.TestCase):
     def test_attaching_repository_preserves_runtime_settings(self):
         with tempfile.TemporaryDirectory() as temp:

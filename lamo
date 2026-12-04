@@ -13,6 +13,7 @@ import json
 import time
 import shlex
 import argparse
+import getpass
 import subprocess
 import shutil
 from pathlib import Path
@@ -734,7 +735,7 @@ def get_ssh_mux_opts(cfg):
     ]
 
 
-def run_ssh(cfg, remote_cmd, interactive=False, capture=False, check=True):
+def run_ssh(cfg, remote_cmd, interactive=False, capture=False, check=True, input_text=None):
     """Execute command on remote cattle node over multiplexed SSH."""
     mux_opts = get_ssh_mux_opts(cfg)
     id_opts = get_ssh_identity_opts(cfg)
@@ -758,6 +759,7 @@ def run_ssh(cfg, remote_cmd, interactive=False, capture=False, check=True):
     res = subprocess.run(
         ssh_cmd,
         text=True,
+        input=input_text,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
         check=check,
@@ -1591,10 +1593,24 @@ def cmd_node_action(base_cfg, args):
             run_ssh(cfg, " ".join(cmd))
         else:
             run_ssh(cfg, "", interactive=True)
+    elif action == "secret":
+        cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
+        command = ["sudo", "-n", "/usr/local/bin/bover", "secret", args.secret_action]
+        if args.secret_action in ("status", "set"):
+            command += [args.scope, args.name]
+        secret = None
+        if getattr(args, "prompt", False):
+            if not sys.stdin.isatty():
+                raise SystemExit("--prompt requires a terminal")
+            secret = getpass.getpass("Secret: ")
+        run_ssh(cfg, shlex.join(command), input_text=secret)
     elif action == "caddy":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
         caddy_act = getattr(args, "action", "status")
-        if caddy_act == "reload":
+        if caddy_act in ("dns-prepare", "dns-install"):
+            prepare = " --prepare-only" if caddy_act == "dns-prepare" else ""
+            run_ssh(cfg, f"sudo -n /usr/local/bin/bover caddy-dns-install{prepare}")
+        elif caddy_act == "reload":
             run_ssh(cfg, "sudo -u bover bover caddy reload")
         elif caddy_act == "logs":
             run_ssh(cfg, "sudo -u bover bover caddy logs", interactive=True)
@@ -1750,6 +1766,13 @@ def cmd_app_action(base_cfg, args):
     elif action == "stats":
         app_arg = shlex.quote(validate_app_name(args.app)) if getattr(args, "app", None) else ""
         run_ssh(cfg, f"sudo -u bover bover stats {app_arg}".strip())
+    elif action == "wildcard-dns":
+        name = validate_app_name(args.name)
+        run_ssh(cfg, f"sudo -n /usr/local/bin/bover wildcard-dns {shlex.quote(name)}")
+    elif action == "route":
+        name = validate_app_name(args.name)
+        enable = " --enable-wildcard" if args.enable_wildcard else ""
+        run_ssh(cfg, f"sudo -u bover bover route {shlex.quote(name)}{enable}")
     elif action == "deploy":
         name = validate_app_name(args.name)
         no_pull = "--no-pull" if getattr(args, "no_pull", False) else ""
@@ -2048,7 +2071,16 @@ Examples:
     n_step_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
     node_sub.add_parser("update", aliases=["update-node"], help="Push latest 'bover' CLI and gateway templates to node")
     n_caddy_p = node_sub.add_parser("caddy", help="Manage central Caddy reverse proxy gateway")
-    n_caddy_p.add_argument("action", choices=["status", "stats", "reload", "logs"], default="status", nargs="?")
+    n_caddy_p.add_argument("action", choices=["status", "stats", "reload", "logs", "dns-prepare", "dns-install"], default="status", nargs="?")
+    n_secret = node_sub.add_parser("secret", help="Manage node-encrypted credentials")
+    n_secret_commands = n_secret.add_subparsers(dest="secret_action", required=True)
+    for secret_action in ("set", "status"):
+        op = n_secret_commands.add_parser(secret_action)
+        op.add_argument("scope")
+        op.add_argument("name")
+        if secret_action == "set":
+            op.add_argument("--prompt", action="store_true", help="Read from a hidden terminal prompt")
+    n_secret_commands.add_parser("install")
     use_p = node_sub.add_parser("use", help="Switch default active server node")
     use_p.add_argument("target_name", help="Node name to make active")
     add_node_p = node_sub.add_parser("add", help="Register a new cattle server node")
@@ -2087,6 +2119,11 @@ Examples:
     ar_p.add_argument("name", help="Application name")
     ars_p = app_sub.add_parser("restart", help="Restart app with zero-downtime")
     ars_p.add_argument("name", help="Application name")
+    awildcard_p = app_sub.add_parser("wildcard-dns", help="Publish the configured application wildcard DNS record")
+    awildcard_p.add_argument("name")
+    aroute_p = app_sub.add_parser("route", help="Apply active app routing from its manifest")
+    aroute_p.add_argument("name")
+    aroute_p.add_argument("--enable-wildcard", action="store_true")
     alogs_p = app_sub.add_parser("logs", help="Tail live logs for an app")
     alogs_p.add_argument("name", help="Application name")
     alogs_p.add_argument("-f", "--follow", action="store_true", help="Follow log output")

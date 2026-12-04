@@ -529,6 +529,43 @@ To keep secrets secure and prevent applications from reading credentials from ne
 
 ---
 
+### Managed credentials and wildcard TLS
+
+Use node-encrypted credentials for application keyrings and gateway DNS tokens. The values live in root-only, host-bound systemd credentials. Bover materializes them to `/run/bover/credentials` at boot. Back up the host key separately when planning recovery to another node. Application credentials are exposed as read-only files owned by the application UID, and gateway DNS credentials are available only to Caddy and node administrators.
+
+```bash
+./lamo -n my-node node update
+./lamo -n my-node node secret install
+./lamo -n my-node node secret set my-app app-keyring < /path/to/private/keyring
+./lamo -n my-node node secret set gateway my-app-dns --prompt
+./lamo -n my-node node secret status gateway my-app-dns
+```
+
+Add the secret references and DNS provider to your `app.json`:
+
+```json
+{
+  "domain": "example.com",
+  "mounted_secrets": ["app-keyring"],
+  "wildcard_tls": {
+    "wildcard": false,
+    "provider": "cloudflare",
+    "secret": "my-app-dns"
+  }
+}
+```
+
+Redeploy the app to mount `/run/secrets/app-keyring`. When the Cloudflare token scoped to the application zone is configured, install the DNS-capable gateway and enable the wildcard route. Caddy issues and renews the certificate through Let's Encrypt DNS-01. Verify TLS against the origin before publishing the wildcard DNS record.
+
+```bash
+./lamo -n my-node node caddy dns-install
+./lamo -n my-node app route my-app --enable-wildcard
+curl --resolve clinic.example.com:443:ORIGIN_IP https://clinic.example.com/
+./lamo -n my-node app wildcard-dns my-app
+```
+
+The DNS command creates one proxied wildcard CNAME to the app's domain. It leaves conflicting records untouched. Renew a gateway token by importing its replacement, then running `node caddy dns-install` so Caddy starts with the new token. Redeploy an app after rotating a credential mounted as a file.
+
 ## 14. Multiple Applications on the Same Internal Port
 
 In Docker, two containers cannot bind the same host port (`ports: ["8080:8080"]`). In this platform:

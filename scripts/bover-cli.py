@@ -35,6 +35,7 @@ import signal
 import http.client
 import urllib.request
 import urllib.error
+import urllib.parse
 import tempfile
 import tarfile
 import gzip
@@ -849,7 +850,277 @@ def reload_caddy():
         print(f"Error reloading Caddy: {e}")
 
 
-def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_log_skip_paths=None):
+MANAGED_SECRET_STORE = Path("/var/lib/bover/credentials")
+MANAGED_SECRET_RUNTIME = Path("/run/bover/credentials")
+SECRET_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
+CLOUDFLARE_DNS_TOKEN = re.compile(rb"(?:[a-zA-Z0-9_-]{35,50}|cf(?:ut|at)_[a-zA-Z0-9_-]{32,256})\Z")
+CADDY_DNS_IMAGE = "bover-caddy:2.11.7-cloudflare-0.2.4"
+
+
+def managed_secret_path(scope: str, name: str, encrypted: bool = False) -> Path:
+    validate_app_name(scope)
+    if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
+        raise ValueError("Secret names must be lowercase ASCII with optional dashes")
+    root = MANAGED_SECRET_STORE if encrypted else MANAGED_SECRET_RUNTIME
+    return root / scope / (f"{name}.cred" if encrypted else name)
+
+
+def write_private_file(path: Path, content: bytes, owner: int = 0, mode: int = 0o400):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            pending = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchown(handle.fileno(), owner, 0)
+            os.fchmod(handle.fileno(), mode)
+        pending.replace(path)
+    finally:
+        if "pending" in locals():
+            pending.unlink(missing_ok=True)
+
+
+def materialize_managed_secret(scope: str, name: str):
+    encrypted = managed_secret_path(scope, name, encrypted=True)
+    result = subprocess.run(
+        ["systemd-creds", f"--name={name}", "decrypt", str(encrypted), "-"],
+        stdout=subprocess.PIPE, check=True,
+    )
+    uid = 0 if scope == "gateway" else pwd.getpwnam(f"app_{re.sub(r'[^a-zA-Z0-9_]', '_', scope)[:18].lower()}").pw_uid
+    path = managed_secret_path(scope, name)
+    if path.exists() and path.read_bytes() == result.stdout:
+        stat = path.stat()
+        if stat.st_uid == uid and stat.st_gid == 0 and stat.st_mode & 0o777 == 0o400:
+            return
+    write_private_file(path, result.stdout, owner=uid)
+
+
+def manage_secrets(action: str, scope: str = "", name: str = ""):
+    if action == "materialize":
+        for encrypted in sorted(MANAGED_SECRET_STORE.glob("*/*.cred")):
+            materialize_managed_secret(encrypted.parent.name, encrypted.stem)
+        return
+    encrypted = managed_secret_path(scope, name, encrypted=True)
+    if action == "status":
+        print(f"{scope}/{name}: {'configured' if encrypted.is_file() else 'missing'}")
+        return
+    if scope != "gateway":
+        if not load_app_config(scope):
+            raise ValueError("Application is not configured in Bover")
+        get_or_create_app_user(scope)
+    secret = sys.stdin.buffer.read(65537)
+    if not secret or len(secret) > 65536 or b"\x00" in secret:
+        raise ValueError("Expected a non-empty secret of at most 64 KiB on stdin")
+    if scope == "gateway":
+        secret = secret.strip()
+        if not CLOUDFLARE_DNS_TOKEN.fullmatch(secret):
+            raise ValueError("Invalid format for the managed Cloudflare API token")
+    result = subprocess.run(
+        ["systemd-creds", "--with-key=host", f"--name={name}", "encrypt", "-", "-"],
+        input=secret, stdout=subprocess.PIPE, check=True,
+    )
+    write_private_file(encrypted, result.stdout)
+    materialize_managed_secret(scope, name)
+    print(f"{scope}/{name}: stored")
+
+
+def install_managed_secret_unit():
+    unit = """[Unit]
+Description=Materialize Bover credentials in memory
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/local/bin/bover secret materialize
+
+[Install]
+WantedBy=docker.service
+"""
+    Path("/etc/systemd/system/bover-secrets.service").write_text(unit)
+    run_cmd("systemctl daemon-reload")
+    run_cmd("systemctl enable bover-secrets.service")
+
+
+def caddy_wildcard_config(tls, domain):
+    if not isinstance(tls, dict) or tls.get("wildcard") is not True:
+        return None
+    if tls.get("provider") != "cloudflare":
+        raise ValueError("The gateway supports cloudflare for DNS-01")
+    name = tls.get("secret", "")
+    if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
+        raise ValueError("Wildcard TLS requires a managed gateway secret")
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{1,62}", domain):
+        raise ValueError("Wildcard TLS requires a DNS domain")
+    return name
+
+
+def cloudflare_dns_request(token, method, path, *, parameters=None, payload=None):
+    if parameters:
+        path += "?" + urllib.parse.urlencode(parameters)
+    client = http.client.HTTPSConnection("api.cloudflare.com", timeout=15)
+    try:
+        body = json.dumps(payload) if payload is not None else None
+        client.request(method, "/client/v4" + path, body=body, headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        })
+        response = client.getresponse()
+        if response.status not in (200, 201):
+            raise RuntimeError(f"Cloudflare DNS request failed (HTTP {response.status})")
+        envelope = json.loads(response.read(1024 * 1024))
+        if not envelope.get("success"):
+            raise RuntimeError("Cloudflare DNS request did not succeed")
+        return envelope["result"]
+    finally:
+        client.close()
+
+
+def apply_wildcard_dns(name):
+    config = load_app_config(name)
+    if not config:
+        raise ValueError("Application is not configured in Bover")
+    domain = config["domain"]
+    secret = caddy_wildcard_config(dict(config.get("wildcard_tls") or {}, wildcard=True), domain)
+    credential = managed_secret_path("gateway", secret)
+    if not credential.is_file():
+        raise ValueError("Import the application's managed gateway DNS credential first")
+    raw_token = credential.read_bytes()
+    if not CLOUDFLARE_DNS_TOKEN.fullmatch(raw_token):
+        raise ValueError("Invalid format for the managed Cloudflare API token")
+    token = raw_token.decode("ascii")
+    zones = cloudflare_dns_request(token, "GET", "/zones", parameters={"name": domain})
+    if len(zones) != 1 or zones[0].get("name") != domain:
+        raise ValueError("Cloudflare did not return the exact application zone")
+    zone_id = zones[0]["id"]
+    if not re.fullmatch(r"[a-f0-9]{32}", zone_id):
+        raise ValueError("Invalid Cloudflare zone identifier")
+    path = f"/zones/{zone_id}/dns_records"
+    wildcard = f"*.{domain}"
+    expected = {"type": "CNAME", "name": wildcard, "content": domain, "proxied": True}
+    records = cloudflare_dns_request(token, "GET", path, parameters={"name.exact": wildcard})
+    if records:
+        if len(records) != 1 or any(records[0].get(key) != value for key, value in expected.items()):
+            raise ValueError("A conflicting wildcard DNS record exists; no changes made")
+    else:
+        created = cloudflare_dns_request(token, "POST", path, payload={**expected, "ttl": 1})
+        if any(created.get(key) != value for key, value in expected.items()):
+            raise RuntimeError("Cloudflare did not return the expected wildcard DNS record")
+    print(f"Wildcard DNS configured: {wildcard}")
+
+
+def install_caddy_dns_gateway(*, prepare_only=False):
+    runtime = MANAGED_SECRET_RUNTIME / "gateway"
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    build = GATEWAY_DIR / "managed-dns"
+    build.mkdir(exist_ok=True)
+    (build / "Dockerfile").write_text("""FROM caddy:2.11.7-builder-alpine AS builder
+RUN xcaddy build v2.11.7 --with github.com/caddy-dns/cloudflare@v0.2.4
+FROM caddy:2.11.7-alpine
+COPY --from=builder /usr/bin/caddy /usr/local/bin/caddy-real
+COPY dns-entrypoint.sh /usr/bin/caddy
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+""")
+    entrypoint = build / "dns-entrypoint.sh"
+    entrypoint.write_text("""#!/bin/sh
+set -eu
+for credential in /run/bover-dns/*; do
+    [ -f "$credential" ] || continue
+    name=${credential##*/}
+    case "$name" in *[!a-z0-9-]*) exit 1 ;; esac
+    variable=$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')
+    export "BOVER_DNS_$variable=$(cat "$credential")"
+done
+exec /usr/local/bin/caddy-real "$@"
+""")
+    entrypoint.chmod(0o755)
+    run_cmd(f"docker build --tag {CADDY_DNS_IMAGE} {shlex.quote(str(build))}")
+    modules = run_cmd(f"docker run --rm --entrypoint caddy {CADDY_DNS_IMAGE} list-modules", capture=True)
+    if "dns.providers.cloudflare" not in modules.splitlines():
+        raise ValueError("Caddy DNS provider module did not build")
+    if prepare_only:
+        print("Caddy DNS image prepared")
+        return
+    with gateway_lock(exclusive=True, wait=True) as acquired:
+        if not acquired:
+            raise RuntimeError("Caddy gateway is busy")
+        activate_caddy_dns_gateway(runtime)
+
+
+def activate_caddy_dns_gateway(runtime):
+    previous_ips = caddy_proxy_ips()
+    override = GATEWAY_DIR / "docker-compose.override.yml"
+    previous = override.read_text() if override.exists() else None
+    if previous is not None and not previous.startswith("# Managed by Bover: DNS gateway\n"):
+        raise ValueError("A gateway override is already in use")
+    override.write_text(f"""# Managed by Bover: DNS gateway
+services:
+  caddy:
+    image: {CADDY_DNS_IMAGE}
+    volumes:
+      - {runtime}:/run/bover-dns:ro
+""")
+    try:
+        run_cmd("docker compose up -d --force-recreate caddy", cwd=GATEWAY_DIR)
+        if caddy_proxy_ips() != previous_ips:
+            raise RuntimeError("Caddy gateway address changed; rolling back")
+        run_cmd(f"docker exec {CADDY_CONTAINER} caddy validate --config /etc/caddy/Caddyfile")
+        if not probe_caddy_health().get("responding"):
+            raise RuntimeError("Caddy gateway did not become healthy")
+    except Exception:
+        if previous is None:
+            override.unlink(missing_ok=True)
+        else:
+            override.write_text(previous)
+        run_cmd("docker compose up -d caddy", cwd=GATEWAY_DIR)
+        raise
+
+
+def apply_app_route(name, *, enable_wildcard=False):
+    config = load_app_config(name)
+    if not config:
+        raise ValueError("Application is not configured in Bover")
+    target = load_app_state(name).get("container")
+    if target not in {f"{name}-blue", f"{name}-green"}:
+        raise ValueError("Deploy the application before applying its route")
+    caddy_file = CONF_DIR / f"{name}.caddy"
+    tls = config.get("wildcard_tls")
+    if enable_wildcard:
+        tls = dict(tls or {}, wildcard=True)
+        caddy_wildcard_config(tls, config["domain"])
+    rule = generate_caddy_rule(
+        name, config["domain"], config["port"], target,
+        redirects=config.get("redirects") or config.get("redirect"),
+        access_log_skip_paths=config.get("access_log_skip_paths"),
+        cloudflare_proxy_cidrs=config.get("cloudflare_proxy_cidrs"),
+        preserve_upstream_security_headers=config.get("preserve_upstream_security_headers") is True,
+        wildcard_tls=tls,
+    )
+    with gateway_lock(exclusive=True, wait=True) as locked:
+        if not locked:
+            raise RuntimeError("Caddy gateway is busy")
+        previous = caddy_file.read_bytes()
+        config_path = config["_config_path"]
+        original_config = config_path.read_bytes()
+        try:
+            caddy_file.write_text(rule)
+            run_cmd(f"docker exec {CADDY_CONTAINER} caddy validate --config /etc/caddy/Caddyfile")
+            if enable_wildcard:
+                # The manifest already exists with ownership assigned by Bover.
+                config_path.write_text(json.dumps({
+                    **json.loads(original_config), "wildcard_tls": tls,
+                }, indent=2) + "\n")
+            run_cmd(f"docker exec {CADDY_CONTAINER} caddy reload --config /etc/caddy/Caddyfile")
+        except Exception:
+            caddy_file.write_bytes(previous)
+            if enable_wildcard:
+                config_path.write_bytes(original_config)
+            raise
+    print(f"Caddy route updated: {name}")
+def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_log_skip_paths=None, cloudflare_proxy_cidrs=None, preserve_upstream_security_headers=False, wildcard_tls=None):
     """Generate production-hardened Caddyfile snippet routing domain to container target."""
     redir_blocks = ""
     if redirects:
@@ -883,11 +1154,53 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
             request>headers>Referer delete
         }"""
 
+    if cloudflare_proxy_cidrs:
+        if not isinstance(cloudflare_proxy_cidrs, list):
+            raise ValueError("cloudflare_proxy_cidrs must be a list of IP networks")
+        networks = " ".join(str(ipaddress.ip_network(cidr, strict=True)) for cidr in cloudflare_proxy_cidrs)
+        proxy = f"""    @cloudflare remote_ip {networks}
+    handle @cloudflare {{
+        reverse_proxy {target_host}:{port} {{
+            header_up X-Real-IP {{http.request.header.CF-Connecting-IP}}
+            header_down -Server
+            header_down -X-Powered-By
+            header_down -Via
+        }}
+    }}
+    handle {{
+        reverse_proxy {target_host}:{port} {{
+            header_up X-Real-IP {{remote_host}}
+            header_down -Server
+            header_down -X-Powered-By
+            header_down -Via
+        }}
+    }}
+"""
+    else:
+        proxy = f"""    reverse_proxy {target_host}:{port} {{
+        header_up X-Real-IP {{remote_host}}
+        header_down -Server
+        header_down -X-Powered-By
+        header_down -Via
+    }}
+"""
+
+    security_headers = "" if preserve_upstream_security_headers else "    import security-headers\n"
+    address = domain
+    tls_config = "    import tls-security\n"
+    credential = caddy_wildcard_config(wildcard_tls, domain)
+    if credential:
+        address = f"{domain}, *.{domain}"
+        variable = credential.upper().replace("-", "_")
+        tls_config = f"""    tls {{
+        protocols tls1.2 tls1.3
+        ca https://acme-v02.api.letsencrypt.org/directory
+        dns cloudflare {{env.BOVER_DNS_{variable}}}
+    }}
+"""
     return f"""# Managed by Lamo CLI for app '{name}'
-{redir_blocks}{domain} {{
-    import tls-security
-    import security-headers
-    encode zstd gzip
+{redir_blocks}{address} {{
+{tls_config}{security_headers}    encode zstd gzip
 
     log {{
         output file /var/log/caddy/{name}-access.log {{
@@ -897,13 +1210,7 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
         {log_format}
     }}
 {skip_access_log}
-    reverse_proxy {target_host}:{port} {{
-        header_up X-Real-IP {{remote_host}}
-        header_down -Server
-        header_down -X-Powered-By
-        header_down -Via
-    }}
-}}
+{proxy}}}
 """
 
 
@@ -923,6 +1230,16 @@ def caddy_proxy_ips() -> str:
     if not addresses:
         raise RuntimeError("Caddy has no address on the gateway network")
     return ",".join(addresses)
+
+
+def resolve_secret_mounts(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
+    names = cfg.get("mounted_secrets", [])
+    if not isinstance(names, list) or (names and app_dir.name == "gateway"):
+        raise ValueError("mounted_secrets must be a list for an application")
+    return [
+        f"{managed_secret_path(app_dir.name, name)}:/run/secrets/{name}:ro"
+        for name in names
+    ]
 
 
 def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
@@ -1560,7 +1877,7 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                     proxy_env = f'    environment:\n      FORWARDED_ALLOW_IPS: "{proxy_ips}"\n' if proxy_ips else ""
 
                     vol_section = ""
-                    app_vols = resolve_app_volumes(cfg, app_dir)
+                    app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
                     if app_vols:
                         vol_lines = "\n".join(f'      - "{v}"' for v in app_vols)
                         vol_section = f"    volumes:\n{vol_lines}\n"
@@ -1630,7 +1947,7 @@ networks:
                     if proxy_ips:
                         env_args += f" --env FORWARDED_ALLOW_IPS={shlex.quote(proxy_ips)}"
 
-                    app_vols = resolve_app_volumes(cfg, app_dir)
+                    app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
                     vol_arg = (" " + " ".join(f"-v {v}" for v in app_vols)) if app_vols else ""
                     run_cmd(f"docker rm -f {target_container} 2>/dev/null || true")
                     bover_gid = get_bover_gid()
@@ -1723,6 +2040,9 @@ networks:
             caddy_file.write_text(generate_caddy_rule(
                 name, domain, port, target_container, redirects=redirects,
                 access_log_skip_paths=cfg.get("access_log_skip_paths"),
+                cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
+                preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
+                wildcard_tls=cfg.get("wildcard_tls"),
             ))
             reload_caddy()
 
@@ -4550,6 +4870,9 @@ def sync_all():
                 caddy_file.write_text(generate_caddy_rule(
                     name, domain, port, target, redirects=redirects,
                     access_log_skip_paths=data.get("access_log_skip_paths"),
+                    cloudflare_proxy_cidrs=data.get("cloudflare_proxy_cidrs"),
+                    preserve_upstream_security_headers=data.get("preserve_upstream_security_headers") is True,
+                    wildcard_tls=data.get("wildcard_tls"),
                 ))
                 run_cmd(f"docker network connect {DOCKER_NETWORK} {target} 2>/dev/null || true")
                 print(f"Synchronized: {name} ({domain} -> {target}:{port})")
@@ -7887,19 +8210,48 @@ def main():
     caddy_p = subparsers.add_parser("caddy", help="Manage central Caddy reverse proxy gateway")
     caddy_p.add_argument("action", choices=["status", "stats", "reload", "logs"], default="status", nargs="?")
 
+    secret_p = subparsers.add_parser("secret", help="Manage node-encrypted credentials")
+    secret_commands = secret_p.add_subparsers(dest="secret_action", required=True)
+    for action in ("set", "status"):
+        secret_op = secret_commands.add_parser(action)
+        secret_op.add_argument("scope")
+        secret_op.add_argument("name")
+    secret_commands.add_parser("install")
+    secret_commands.add_parser("materialize")
+    route_p = subparsers.add_parser("route", help="Apply active app routing from its manifest")
+    route_p.add_argument("name")
+    route_p.add_argument("--enable-wildcard", action="store_true")
+    records_p = subparsers.add_parser("wildcard-dns", help="Publish the configured application wildcard DNS record")
+    records_p.add_argument("name")
+    dns_p = subparsers.add_parser("caddy-dns-install", help="Prepare or activate the Caddy DNS gateway")
+    dns_p.add_argument("--prepare-only", action="store_true")
+
     args = parser.parse_args()
     if not args.command:
         parser.print_help()
         sys.exit(1)
 
     # Principle of least privilege: drop root privileges to 'bover' daemon user
-    if args.command not in ("init", "systemd"):
+    if args.command in ("secret", "caddy-dns-install", "wildcard-dns") and os.geteuid() != 0:
+        parser.error("this command requires root")
+    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns"):
         drop_privileges_to_bover()
 
     if args.command == "init":
         init_gateway()
     elif args.command == "systemd":
         install_systemd_units()
+    elif args.command == "secret":
+        if args.secret_action == "install":
+            install_managed_secret_unit()
+        else:
+            manage_secrets(args.secret_action, getattr(args, "scope", ""), getattr(args, "name", ""))
+    elif args.command == "route":
+        apply_app_route(args.name, enable_wildcard=args.enable_wildcard)
+    elif args.command == "wildcard-dns":
+        apply_wildcard_dns(args.name)
+    elif args.command == "caddy-dns-install":
+        install_caddy_dns_gateway(prepare_only=args.prepare_only)
     elif args.command == "deploy":
         deploy_app(args.name, no_pull=args.no_pull, resume=args.resume)
     elif args.command == "rollback":

@@ -1490,9 +1490,12 @@ def _git_permission_error(exc):
     if not isinstance(exc, subprocess.CalledProcessError):
         return None
     for line in (exc.stderr or "").splitlines():
-        if not line.startswith("remote:") and ".git/" in line and (
-            "insufficient permission" in line.lower() or "permission denied" in line.lower()
-        ):
+        if line.startswith("remote:"):
+            continue
+        lowered = line.lower()
+        metadata = ".git/" in line and ("insufficient permission" in lowered or "permission denied" in lowered)
+        checkout = line.startswith(("error: unable to unlink old ", "error: unable to create file ", "fatal: cannot create directory ")) and "permission denied" in lowered
+        if metadata or checkout:
             return line.strip()
     return None
 

@@ -30,6 +30,9 @@ commit() {
     git_as_bover -C "$upstream" -c user.name=Harness -c user.email=harness@example.test \
         commit -q --allow-empty -m "$1"
 }
+runuser -u bover -- mkdir -p "$upstream/web/src"
+runuser -u bover -- touch "$upstream/web/src/view.txt"
+git_as_bover -C "$upstream" add web/src/view.txt
 commit Initial
 git_as_bover -C "$app" init -q --shared=group -b main
 git_as_bover -C "$app" remote add origin "$upstream"
@@ -77,4 +80,17 @@ sync_checkout
 test "$(stat -c %a "$app/.git/FETCH_HEAD")" = 664
 test "$(stat -c %a "$app/data")" = 700
 test "$(stat -c %a /opt/apps/outside)" = 755
+# Reproduce the next pull after a deployment reconciles ownership of tracked sources.
+runuser -u bover -- sh -c 'printf "%s\n" "new-source" > "$1/web/src/view.txt"' -- "$upstream"
+git_as_bover -C "$upstream" add web/src/view.txt
+commit "Update tracked source"
+chmod 0755 "$app/web/src"
+mkdir -p "$app/scratch"
+chown app_demo:bover "$app/scratch"
+chmod 0700 "$app/scratch"
+sync_checkout
+test "$(cat "$app/web/src/view.txt")" = new-source
+test "$(stat -c %a "$app/web/src")" = 2775
+test "$(stat -c %a "$app/scratch")" = 700
+test "$(stat -c %a "$app/data")" = 700
 echo "Git permission recovery verified."

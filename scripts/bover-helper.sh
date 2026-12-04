@@ -18,6 +18,34 @@ CLEAN_NAME="$(echo "${APP_NAME}" | tr -cd 'a-zA-Z0-9_' | cut -c1-18 | tr '[:uppe
 APP_USER="app_${CLEAN_NAME}"
 APP_DIR="/opt/apps/${APP_NAME}"
 
+share_worktree_permissions() {
+    # Git replaces tracked files by unlinking them in their parent directories.
+    # Run both discovery and chmod as the app user. Leave the data volume,
+    # untracked directories and paths with symlink components untouched.
+    runuser -u "${APP_USER}" -- bash -euo pipefail -c '
+        app_dir=$1
+        app_user=$2
+        cd "$app_dir"
+        git ls-files -z | (
+            declare -A directories=()
+            while IFS= read -r -d "" file; do
+                case "$file" in data/*) continue ;; esac
+                while [[ "$file" == */* ]]; do
+                    file=${file%/*}
+                    directories["$file"]=1
+                done
+            done
+            for directory in "${!directories[@]}"; do
+                path="$app_dir/$directory"
+                if [[ -d "$path" && "$(realpath -e -- "$path")" == "$path" ]]; then
+                    find "$path" -maxdepth 0 -type d -user "$app_user" -group bover \
+                        ! -perm -2070 -exec chmod g+rws -- {} +
+                fi
+            done
+        )
+    ' -- "${APP_DIR}" "${APP_USER}"
+}
+
 share_git_permissions() {
     local git_dir="${APP_DIR}/.git"
     if [[ ! -L "${APP_DIR}" && -d "${git_dir}" && ! -L "${git_dir}" ]]; then
@@ -28,6 +56,7 @@ share_git_permissions() {
         # Git opens FETCH_HEAD in place instead of replacing it with a lockfile.
         runuser -u "${APP_USER}" -- find "${git_dir}" -maxdepth 1 -type f -name FETCH_HEAD \
             -user "${APP_USER}" -group bover -links 1 ! -perm -0060 -exec chmod g+rw {} +
+        share_worktree_permissions
     fi
 }
 

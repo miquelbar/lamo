@@ -391,7 +391,7 @@ If GitHub rejects the node's dedicated key, register the displayed public key as
 
 When `"auto_deploy": true` is enabled, the `bover-autodeploy.timer` systemd service checks GitHub every 60 seconds using `git ls-remote` (lightweight, under 1 second). When a new commit is detected on `master`, it executes an automated Blue/Green deployment without manual intervention.
 
-If Git reports a local permission error inside `.git`, Bover uses its scoped helper to restore group access to app-owned Git directories and `FETCH_HEAD`, then retries synchronization once. CI reproduces these failures using separate Linux users and a real Git repository. Run the same harness with `sudo bash tests/git-permission-recovery.sh` on a disposable Linux host with Git, Python, and sudo.
+If Git reports a local permission error in its metadata or while replacing tracked files, Bover uses its scoped helper to restore group access to the relevant app-owned directories and `FETCH_HEAD`, then retries synchronization once. The helper leaves untracked directories and the data volume out of worktree permission recovery. CI reproduces these failures using separate Linux users and a real Git repository. Run the same harness with `sudo bash tests/git-permission-recovery.sh` on a disposable Linux host with Git, Python, and sudo.
 
 ### D. Zero-Downtime Blue/Green Deployment Strategy
 When running `./lamo deploy <app>`:

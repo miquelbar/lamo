@@ -1521,10 +1521,38 @@ def git_sync(app_dir, repo=None, branch="master", revision=None):
     branch_arg = shlex.quote(branch)
     checkout_revision = f"LC_ALL=C git checkout --detach {shlex.quote(revision)}" if revision else None
 
-    if not git_dir.exists() and repo:
+    new_checkout = not git_dir.exists()
+    empty_checkout = False
+    if not new_checkout and repo:
+        # A previous initialization can have failed before fetching any objects.
+        refs = run_cmd("git for-each-ref --count=1", capture=True, cwd=app_dir)
+        if not refs:
+            objects = run_cmd("git count-objects -v", capture=True, cwd=app_dir)
+            counts = dict(line.split(": ", 1) for line in objects.splitlines() if ": " in line)
+            empty_checkout = all(counts.get(key) == "0" for key in ("count", "in-pack", "packs")) and "alternate" not in counts
+
+    if repo and (new_checkout or empty_checkout):
         print(f"==> Initializing and fetching repository '{repo}' ({branch})...")
-        run_cmd("git init --shared=group", cwd=app_dir)
-        run_cmd(f"git remote add origin {shlex.quote(repo)}", cwd=app_dir)
+        remote_ref = f"refs/heads/{branch}"
+        refs = run_cmd(shlex.join(["git", "ls-remote", "--refs", "--exit-code", repo, remote_ref]), capture=True, cwd=app_dir)
+        object_id = refs.split()[0]
+        if re.fullmatch(r"[a-f0-9]{64}", object_id):
+            object_format = "sha256"
+        elif re.fullmatch(r"[a-f0-9]{40}", object_id):
+            object_format = "sha1"
+        else:
+            raise ValueError("Unsupported Git object format in remote branch")
+        if new_checkout:
+            run_cmd(f"git init --shared=group --object-format={object_format}", cwd=app_dir)
+            run_cmd(f"git remote add origin {shlex.quote(repo)}", cwd=app_dir)
+        else:
+            origin = run_cmd("git remote get-url origin", capture=True, cwd=app_dir)
+            if origin != repo:
+                raise ValueError("The empty managed checkout has a different origin")
+            current_format = run_cmd("git rev-parse --show-object-format", capture=True, cwd=app_dir)
+            if current_format != object_format:
+                run_cmd("git config --local core.repositoryformatversion 1", cwd=app_dir)
+                run_cmd(f"git config --local extensions.objectformat {object_format}", cwd=app_dir)
         run_cmd(f"git fetch origin {branch_arg}", cwd=app_dir)
         run_cmd(checkout_revision or f"git checkout -B {branch_arg} {shlex.quote(f'origin/{branch}')}", cwd=app_dir)
     elif git_dir.exists():

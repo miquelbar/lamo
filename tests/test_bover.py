@@ -1204,6 +1204,8 @@ class TestGitSyncDeployment(unittest.TestCase):
     def test_git_permission_recovery_is_attempted_once_and_only_for_local_permissions(self):
         for stderr, retries in (
             ("error: insufficient permission for adding an object to repository database .git/objects", 1),
+            ("error: unable to unlink old 'web/src/view.tsx': Permission denied", 1),
+            ("remote: error: unable to unlink old 'web/src/view.tsx': Permission denied", 0),
             ("git@github.com: Permission denied (publickey).", 0),
         ):
             with self.subTest(stderr=stderr), tempfile.TemporaryDirectory() as tmp:

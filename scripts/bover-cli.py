@@ -2347,14 +2347,18 @@ def manage_env(target="shared", set_vars=None, unset_vars=None):
                 print(f"  [-] Unset {k}")
 
     if changed:
-        with open(env_file, "w") as f:
-            f.write(f"# {title}\n# Last updated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-            for k, v in sorted(env_map.items()):
-                f.write(f"{k}={v}\n")
-        try:
-            os.chmod(env_file, mode)
-        except Exception:
-            pass
+        with tempfile.NamedTemporaryFile(mode="w", dir=env_dir, prefix=".env-", delete=False) as f:
+            candidate = Path(f.name)
+            try:
+                f.write(f"# {title}\n# Last updated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+                for k, v in sorted(env_map.items()):
+                    f.write(f"{k}={v}\n")
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+                candidate.replace(env_file)
+            finally:
+                candidate.unlink(missing_ok=True)
         print(f"==> Saved changes to {env_file} (mode {oct(mode)}).")
         if target_name != "shared":
             print(f"💡 Tip: Run 'bover restart {target_name}' to apply updated environment variables to the container.")

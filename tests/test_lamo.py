@@ -723,6 +723,7 @@ class TestLamoArgparse(unittest.TestCase):
         html = (BASE_DIR / "docs" / "index.html").read_text()
         self.assertIn("Content-Security-Policy", html)
         self.assertNotIn("gc.zgo.at/count.js", html)
+        self.assertIn("https://miquelbar.goatcounter.com/count?p=/lamo/", html)
 
     def test_node_harden_routing_and_dry_run(self):
         base_cfg = {

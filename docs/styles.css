@@ -660,3 +660,12 @@ footer {
         min-block-size: 44px;
     }
 }
+
+.analytics-pixel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+    pointer-events: none;
+}

@@ -121,6 +121,18 @@ if [ -n "${SSH_USER_AUTH:-}" ] && [ -f "${SSH_USER_AUTH}" ]; then
     fi
 fi
 
+# Under pam_exec, OpenSSH has not yet exported SSH_USER_AUTH; extract the exact
+# sshd-authenticated SHA256 fingerprint logged by our parent sshd process ($PPID)
+if [ "${TRUSTED}" = "false" ] && [ -z "${FP}" ] && command -v journalctl >/dev/null 2>&1; then
+    ACCEPTED_LINE="$(journalctl -n 20 --no-pager "_PID=${PPID}" -o cat 2>/dev/null | grep -E "Accepted publickey for ${USER_NAME} from " | tail -n1 || true)"
+    if [ -z "${ACCEPTED_LINE}" ] && [ -n "${CLIENT_IP}" ]; then
+        ACCEPTED_LINE="$(journalctl --since "-10 seconds" --no-pager -t sshd -t sshd-session -o cat 2>/dev/null | grep -E "Accepted publickey for ${USER_NAME} from ${CLIENT_IP} " | tail -n1 || true)"
+    fi
+    if [ -n "${ACCEPTED_LINE}" ]; then
+        FP="$(printf '%s\n' "${ACCEPTED_LINE}" | grep -oE 'SHA256:[A-Za-z0-9+/=]+' | tail -n1 || true)"
+    fi
+fi
+
 # Fallback fingerprint comparison if key blob format differed
 if [ "${TRUSTED}" = "false" ] && [ -n "${FP}" ] && [ -f "${USER_KEYS}" ]; then
     while IFS= read -r line || [ -n "${line}" ]; do
@@ -129,7 +141,7 @@ if [ "${TRUSTED}" = "false" ] && [ -n "${FP}" ] && [ -f "${USER_KEYS}" ]; then
             case "${line}" in
                 \#*) ;; # skip comment
                 *)
-                    line_fp="$(echo "${line}" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
+                    line_fp="$(printf '%s\n' "${line}" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
                     if [ -n "${line_fp}" ] && [ "${line_fp}" = "${FP}" ]; then
                         TRUSTED=true
                         break

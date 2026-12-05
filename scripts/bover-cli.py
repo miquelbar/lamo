@@ -6515,6 +6515,8 @@ def cmd_backup_verify(app_name: str, key: Optional[str] = None, file_path: Optio
 
         cfg_status = "🟢 Valid JSON" if res.get("app_json_valid") else "🔴 Invalid / Missing"
         env_status = f"🟢 Present ({res.get('env_vars_count', 0)} secrets)" if res.get("env_vars_count", 0) > 0 else "⚪ None"
+        enc_status = "🔒 AES-256-CBC (PBKDF2)" if res.get("encrypted") else "⚪ Unencrypted (.tar.gz)"
+        print(f" Encryption:    {enc_status}")
         print(f" Config & Env:  {cfg_status} | .env: {env_status}")
         print(f"{BOLD}{'-' * 82}{RESET}")
 
@@ -6656,17 +6658,19 @@ def rotate_local_backups(app_name: str, keep_days: int = 5) -> Tuple[int, int]:
 
     candidates: List[Tuple[Path, datetime, int]] = []
 
-    # 1. Inspect app-specific backup folder
+    # 1. Inspect app-specific backup folder (both legacy .tar.gz and encrypted .tar.gz.enc)
     if app_backup_dir.exists():
-        for p in app_backup_dir.glob("*.tar.gz"):
-            ts = parse_backup_timestamp(p.name, p)
-            candidates.append((p, ts, p.stat().st_size))
+        for pattern in ("*.tar.gz", "*.tar.gz.enc"):
+            for p in app_backup_dir.glob(pattern):
+                ts = parse_backup_timestamp(p.name, p)
+                candidates.append((p, ts, p.stat().st_size))
 
     # 2. Inspect root backups folder for pre-decommission archives
     if backups_base.exists():
-        for p in backups_base.glob(f"{app_name}-pre-decommission-*.tar.gz"):
-            ts = parse_backup_timestamp(p.name, p)
-            candidates.append((p, ts, p.stat().st_size))
+        for pattern in (f"{app_name}-pre-decommission-*.tar.gz", f"{app_name}-pre-decommission-*.tar.gz.enc"):
+            for p in backups_base.glob(pattern):
+                ts = parse_backup_timestamp(p.name, p)
+                candidates.append((p, ts, p.stat().st_size))
 
     if not candidates:
         return 0, 0
@@ -6711,16 +6715,17 @@ def rotate_all_local_backups(keep_days: int = 5) -> Tuple[int, int]:
 
     # Also clean orphaned root archives older than keep_days
     cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
-    for p in backups_base.glob("*.tar.gz"):
-        ts = parse_backup_timestamp(p.name, p)
-        if ts < cutoff:
-            try:
-                size = p.stat().st_size
-                p.unlink(missing_ok=True)
-                total_pruned += 1
-                total_freed += size
-            except Exception:
-                pass
+    for pattern in ("*.tar.gz", "*.tar.gz.enc"):
+        for p in backups_base.glob(pattern):
+            ts = parse_backup_timestamp(p.name, p)
+            if ts < cutoff:
+                try:
+                    size = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    total_pruned += 1
+                    total_freed += size
+                except Exception:
+                    pass
 
     return total_pruned, total_freed
 

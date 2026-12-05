@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 # Add project root to sys.path
@@ -25,6 +26,39 @@ loader = SourceFileLoader("lamo", str(BASE_DIR / "lamo"))
 spec = importlib.util.spec_from_loader("lamo", loader)
 lamo_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lamo_mod)
+
+
+class TestPortableCredentialCLI(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.archive = Path(self.temp.name) / "backup.age"
+        self.cfg = {}
+        registry = patch.object(lamo_mod, "get_nodes_registry", return_value={})
+        node = patch.object(lamo_mod, "resolve_active_node", return_value=(self.cfg, {}))
+        self.addCleanup(registry.stop)
+        self.addCleanup(node.stop)
+        registry.start()
+        node.start()
+
+    def test_backup_rejects_plaintext_response(self):
+        args = SimpleNamespace(node_action="secret", secret_action="backup", scope="demo",
+                               name="keyring", output=str(self.archive), recipient="age1pq1fixture")
+        with patch.object(lamo_mod, "run_ssh", return_value="plaintext fixture"):
+            with self.assertRaisesRegex(SystemExit, "armored age archive"):
+                lamo_mod.cmd_node_action({}, args)
+        self.assertFalse(self.archive.exists())
+
+    def test_restore_does_not_send_partial_output_from_failed_decryption(self):
+        self.archive.write_text("invalid fixture")
+        args = SimpleNamespace(node_action="secret", secret_action="restore", scope="demo",
+                               name="keyring", archive=str(self.archive), identity="/offline/key")
+        with (patch.object(lamo_mod.shutil, "which", return_value="/usr/bin/age"),
+              patch.object(lamo_mod.subprocess, "run", return_value=MagicMock(returncode=1, stdout=b"partial")),
+              patch.object(lamo_mod, "run_ssh") as ssh):
+            with self.assertRaisesRegex(SystemExit, "Backup authentication failed"):
+                lamo_mod.cmd_node_action({}, args)
+        ssh.assert_not_called()
 
 
 class TestLamoConfigAndNodes(unittest.TestCase):
@@ -636,6 +670,103 @@ class TestLamoArgparse(unittest.TestCase):
                 saved_nodes = json.loads(nodes_file.read_text())
                 self.assertFalse(saved_nodes["nodes"]["node-alpha"]["uptime_monitor"])
                 self.assertIn('UPTIME_MONITOR="false"', config_file.read_text())
+
+    def test_app_add_quotes_repo_domain_branch(self):
+        base_cfg = {
+            "SERVER_IP": "127.0.0.1",
+            "ADMIN_USER": "test",
+            "SSH_PORT": "2245",
+            "SERVER_HOSTNAME": "test",
+        }
+        argv = [
+            "lamo", "app", "add", "https://github.com/org/repo;id",
+            "--domain", "evil.example.com;id",
+            "--branch", "main$(touch /tmp/x)",
+        ]
+        with patch("sys.argv", argv), \
+             patch.object(lamo_mod, "load_base_config", return_value=base_cfg), \
+             patch.object(lamo_mod, "resolve_active_node", return_value=(base_cfg, {})), \
+             patch.object(lamo_mod, "run_ssh") as mock_ssh:
+            lamo_mod.main()
+            cmd = mock_ssh.call_args[0][1]
+            self.assertIn("'https://github.com/org/repo;id'", cmd)
+            self.assertIn("'evil.example.com;id'", cmd)
+            self.assertIn("'main$(touch /tmp/x)'", cmd)
+
+    def test_validate_app_name_rejects_reserved_names(self):
+        for reserved in ("gateway", "shared", "backups", "Gateway"):
+            with self.assertRaises(SystemExit):
+                lamo_mod.validate_app_name(reserved)
+        self.assertEqual(lamo_mod.validate_app_name("my-app_1"), "my-app_1")
+
+    def test_update_config_env_var_rejects_newlines_and_escapes_quotes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "config.env"
+            cfg_file.write_text('ADMIN_USER="admin"\n')
+            with patch.object(lamo_mod, "CONFIG_PATH", cfg_file):
+                with self.assertRaises(ValueError):
+                    lamo_mod.update_config_env_var("ADMIN_USER", "admin\nEVIL=1")
+                lamo_mod.update_config_env_var("NOTES", 'a"b$c')
+                self.assertIn('NOTES="a\\"b\\$c"', cfg_file.read_text())
+
+    def test_migrate_ssh_key_rejects_multiline_pubkey(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            priv = tmp / "id_ed25519"
+            pub = tmp / "id_ed25519.pub"
+            priv.write_text("PRIV\n")
+            pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExtra evil@host\n")
+            cfg = {"SERVER_IP": "192.0.2.10", "ADMIN_USER": "testadmin", "SSH_PORT": "2245"}
+            self.assertFalse(lamo_mod.migrate_node_ssh_key(cfg, str(priv)))
+
+    def test_docs_index_has_csp_and_no_unverified_goatcounter(self):
+        html = (BASE_DIR / "docs" / "index.html").read_text()
+        self.assertIn("Content-Security-Policy", html)
+        self.assertNotIn("gc.zgo.at/count.js", html)
+
+    def test_node_harden_routing_and_dry_run(self):
+        base_cfg = {
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "testadmin",
+            "SSH_PORT": "2245",
+            "SERVER_HOSTNAME": "test",
+        }
+        with patch("sys.argv", ["lamo", "node", "harden", "--dry-run"]), \
+             patch.object(lamo_mod, "load_base_config", return_value=base_cfg), \
+             patch.object(lamo_mod, "resolve_active_node", return_value=(base_cfg, {})), \
+             patch.object(lamo_mod, "cmd_harden_node") as mock_harden:
+            lamo_mod.main()
+            mock_harden.assert_called_once_with(base_cfg, dry_run=True)
+
+        with patch("sys.argv", ["lamo", "node", "harden", "prod-1"]), \
+             patch.object(lamo_mod, "load_base_config", return_value=base_cfg), \
+             patch.object(lamo_mod, "resolve_active_node", return_value=(base_cfg, {})) as mock_res, \
+             patch.object(lamo_mod, "cmd_harden_node") as mock_harden:
+            lamo_mod.main()
+            mock_res.assert_called_once_with(base_cfg, "prod-1")
+            mock_harden.assert_called_once_with(base_cfg, dry_run=False)
+
+    def test_cmd_harden_node_uses_private_staging_and_dry_run_flag(self):
+        cfg = {
+            "NODE_NAME": "node-alpha",
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "testadmin",
+            "SSH_PORT": "2245",
+        }
+        with patch.object(lamo_mod, "get_ssh_mux_opts", return_value=[]), \
+             patch.object(lamo_mod, "get_ssh_identity_opts", return_value=[]), \
+             patch.object(lamo_mod, "run_ssh") as mock_ssh, \
+             patch("subprocess.run") as mock_scp:
+            lamo_mod.cmd_harden_node(cfg, dry_run=True)
+            mock_scp.assert_called_once()
+            self.assertEqual(mock_scp.call_args[0][0][0], "scp")
+            self.assertEqual(mock_ssh.call_count, 3)
+            prep_cmd = mock_ssh.call_args_list[0][0][1]
+            exec_cmd = mock_ssh.call_args_list[1][0][1]
+            cleanup_cmd = mock_ssh.call_args_list[2][0][1]
+            self.assertIn("mkdir -m 0700 -- /tmp/lamo-harden-", prep_cmd)
+            self.assertIn("harden-node.sh testadmin 1", exec_cmd)
+            self.assertIn("rm -rf -- /tmp/lamo-harden-", cleanup_cmd)
 
 
 if __name__ == "__main__":

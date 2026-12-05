@@ -12,17 +12,43 @@ import re
 import json
 import time
 import shlex
+import secrets
 import argparse
 import getpass
 import subprocess
 import shutil
+import tempfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = None
 NODES_CONFIG_PATH = None
 SSH_MUX_DIR = Path(f"/tmp/ssh-mux-{os.getuid()}")
-SSH_MUX_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_ssh_mux_dir() -> Path:
+    """Create and verify private (0700, current-UID-owned) SSH mux directory."""
+    SSH_MUX_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        st = os.lstat(SSH_MUX_DIR)
+        if not os.path.isdir(SSH_MUX_DIR) or os.path.islink(SSH_MUX_DIR) or st.st_uid != os.getuid():
+            raise RuntimeError(f"Unsafe SSH mux directory ownership/type: {SSH_MUX_DIR}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.chmod(SSH_MUX_DIR, 0o700)
+    except OSError:
+        pass
+    return SSH_MUX_DIR
+
+
+def _safe_mux_node_name(node_name: str) -> str:
+    """Sanitize node name used for SSH mux socket filename (prevent path traversal)."""
+    raw = str(node_name or "default").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", raw):
+        return re.sub(r"[^a-zA-Z0-9._-]", "_", raw).strip(".")[:64] or "default"
+    return raw
+
+
+_ensure_ssh_mux_dir()
 
 # ANSI Colors
 GOLD = "\033[38;5;214m"
@@ -90,12 +116,21 @@ def format_table(headers, rows, max_width=None):
     return header_line, sep_line, row_lines
 
 
+RESERVED_APP_NAMES = frozenset({"gateway", "shared", "backups", ".vault", ".ssh", ".cache"})
+
+
 def validate_app_name(name: str) -> str:
-    """Validate app name to prevent shell injection or path traversal."""
+    """Validate app name to prevent shell injection, path traversal, or reserved infrastructure collision."""
     if not name:
         return ""
-    if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$", name) or ".." in name or "/" in name or "\\" in name:
-        print(f"{RED}ERROR: Invalid application name '{name}'. Must be 1-32 alphanumeric characters, dashes, or dots.{RESET}", file=sys.stderr)
+    if (
+        not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$", name)
+        or ".." in name
+        or "/" in name
+        or "\\" in name
+        or name.lower() in RESERVED_APP_NAMES
+    ):
+        print(f"{RED}ERROR: Invalid or reserved application name '{name}'. Must be 1-32 alphanumeric characters, dashes, or dots (excluding gateway/shared/backups).{RESET}", file=sys.stderr)
         sys.exit(1)
     return name
 
@@ -243,6 +278,13 @@ def validate_ssh_port(port) -> int:
 
 def update_config_env_var(key: str, value: str) -> bool:
     """Update or append a KEY=\"value\" entry in the active config.env preserving comments and order."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", str(key)):
+        raise ValueError(f"Invalid config.env key: {key!r}")
+    val_str = str(value)
+    if any(ch in val_str for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid control/newline character in config.env value for {key}")
+    escaped_val = val_str.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+
     config_file = get_active_config_path()
     if not config_file.exists():
         return False
@@ -250,7 +292,7 @@ def update_config_env_var(key: str, value: str) -> bool:
     raw = config_file.read_text()
     lines = raw.splitlines(keepends=True)
     pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
-    new_line = f'{key}="{value}"\n'
+    new_line = f'{key}="{escaped_val}"\n'
     updated = False
     new_lines = []
     for line in lines:
@@ -271,8 +313,9 @@ def update_config_env_var(key: str, value: str) -> bool:
 
 def close_ssh_mux(cfg):
     """Close and remove any cached SSH ControlMaster sockets for this node."""
-    node_name = cfg.get("NODE_NAME", "default")
-    node_socket = SSH_MUX_DIR / f"{node_name}.sock"
+    mux_dir = _ensure_ssh_mux_dir()
+    node_name = _safe_mux_node_name(cfg.get("NODE_NAME", "default"))
+    node_socket = mux_dir / f"{node_name}.sock"
     if node_socket.exists():
         subprocess.run(
             [
@@ -289,7 +332,7 @@ def close_ssh_mux(cfg):
             pass
     # Also remove any state.py hashed sockets in SSH_MUX_DIR so future commands reconnect cleanly
     try:
-        for sock in SSH_MUX_DIR.iterdir():
+        for sock in mux_dir.iterdir():
             if sock.is_socket():
                 try:
                     sock.unlink(missing_ok=True)
@@ -319,14 +362,127 @@ def get_ssh_identity_opts(cfg):
     return []
 
 
-def probe_ssh_port(host: str, user: str, port: int, timeout: int = 6, identity_file=None) -> bool:
+def _known_hosts_hostspec(host: str, port: int) -> str:
+    """Return OpenSSH known_hosts host specifier for (host, port)."""
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
+def _lookup_known_host_keys(host: str, port: int, known_hosts_path: Path = None) -> list:
+    """Return existing (key_type, key_b64) entries in known_hosts for (host, port)."""
+    kh = known_hosts_path or (Path.home() / ".ssh" / "known_hosts")
+    if not kh.exists():
+        return []
+    spec = _known_hosts_hostspec(host, port)
+    try:
+        res = subprocess.run(
+            ["ssh-keygen", "-F", spec, "-f", str(kh)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception:
+        return []
+    keys = []
+    if res.returncode == 0 and res.stdout:
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            if len(parts) >= 3:
+                keys.append((parts[1], parts[2]))
+    return keys
+
+
+def _pin_migrated_host_key(host: str, old_port: int, new_port: int, known_hosts_path: Path = None) -> bool:
+    """
+    Preserve SSH host-key continuity across port migration:
+    copy the already-trusted key(s) for [host]:old_port to [host]:new_port in known_hosts
+    so connections on new_port enforce StrictHostKeyChecking=yes without TOFU MITM exposure.
+    """
+    kh = known_hosts_path or (Path.home() / ".ssh" / "known_hosts")
+    old_keys = _lookup_known_host_keys(host, old_port, known_hosts_path=kh)
+    if not old_keys:
+        return False
+    existing_new = set(_lookup_known_host_keys(host, new_port, known_hosts_path=kh))
+    new_spec = _known_hosts_hostspec(host, new_port)
+    to_add = [(kt, kb) for kt, kb in old_keys if (kt, kb) not in existing_new]
+    if to_add:
+        kh.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(kh, "a") as f:
+            for kt, kb in to_add:
+                f.write(f"{new_spec} {kt} {kb}\n")
+        try:
+            os.chmod(kh, 0o600)
+        except OSError:
+            pass
+    return True
+
+
+def _verify_and_pin_bootstrap_host_key(host: str, port: int, known_hosts_path: Path = None) -> bool:
+    """
+    Ensure host key for (host, port) is verified before sending an interactive bootstrap password.
+    If already in known_hosts, succeeds immediately. Otherwise scans host key, displays its SHA-256
+    fingerprint, and requires explicit operator confirmation before pinning into known_hosts.
+    """
+    kh = known_hosts_path or (Path.home() / ".ssh" / "known_hosts")
+    if _lookup_known_host_keys(host, port, known_hosts_path=kh):
+        return True
+    try:
+        scan = subprocess.run(
+            ["ssh-keyscan", "-T", "5", "-p", str(int(port)), "--", host],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception:
+        return False
+    key_lines = [ln.strip() for ln in (scan.stdout or "").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if scan.returncode != 0 or not key_lines:
+        print(f"{RED}✗ Could not retrieve SSH host key from {host}:{port} for verification.{RESET}")
+        return False
+
+    fp_res = subprocess.run(
+        ["ssh-keygen", "-lf", "-"],
+        input="\n".join(key_lines) + "\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    print(f"\n{GOLD}⚠ Unverified SSH host key for {host}:{port}:{RESET}")
+    if fp_res.stdout:
+        for fl in fp_res.stdout.strip().splitlines():
+            print(f"   {CYAN}{fl}{RESET}")
+    if not sys.stdin.isatty():
+        print(f"{RED}✗ Refusing to auto-trust unseen SSH host key in non-interactive mode. Pre-pin {host}:{port} in {kh}.{RESET}")
+        return False
+    ans = input(f"Trust and pin this SSH host key for {host}:{port}? [y/N]: ").strip().lower()
+    if ans not in ("y", "yes"):
+        print(f"{RED}✗ Aborted: SSH host key was not confirmed.{RESET}")
+        return False
+
+    kh.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    new_spec = _known_hosts_hostspec(host, port)
+    with open(kh, "a") as f:
+        for kl in key_lines:
+            parts = kl.split()
+            if len(parts) >= 3:
+                f.write(f"{new_spec} {parts[1]} {parts[2]}\n")
+    try:
+        os.chmod(kh, 0o600)
+    except OSError:
+        pass
+    return True
+
+
+def probe_ssh_port(host: str, user: str, port: int, timeout: int = 6, identity_file=None, strict_host_key: str = "accept-new") -> bool:
     """Test direct (non-multiplexed) key-based SSH connectivity on a specific port."""
     cmd = [
         "ssh",
         "-o", "ControlMaster=no",
         "-o", "ControlPath=none",
         "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"StrictHostKeyChecking={strict_host_key}",
         "-o", f"ConnectTimeout={timeout}",
         "-o", "LogLevel=ERROR",
     ]
@@ -443,14 +599,14 @@ fi
 """
 
 
-def _run_remote_sudo_script(host: str, user: str, port: int, script: str, identity_file=None) -> subprocess.CompletedProcess:
+def _run_remote_sudo_script(host: str, user: str, port: int, script: str, identity_file=None, strict_host_key: str = "accept-new") -> subprocess.CompletedProcess:
     """Execute a bash script remotely as root over a direct (non-multiplexed) SSH connection."""
     cmd = [
         "ssh",
         "-o", "ControlMaster=no",
         "-o", "ControlPath=none",
         "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"StrictHostKeyChecking={strict_host_key}",
         "-o", "ConnectTimeout=10",
         "-o", "LogLevel=ERROR",
     ]
@@ -527,6 +683,10 @@ def migrate_node_ssh_port(cfg, new_port: int) -> bool:
             print(f"  Verify connectivity or use '{CYAN}--local-only{RESET}' to update local settings without touching the server.")
             return False
 
+    # Preserve host-key continuity across port migration: pin existing old_port host key onto new_port
+    pinned_new_key = _pin_migrated_host_key(host, old_port, new_port)
+    new_port_kwargs = {"strict_host_key": "yes"} if pinned_new_key else {}
+
     if not already_on_new:
         # Phase 1: Open new port alongside old port
         print(f"  [1/3] Enabling dual-port SSH listening ({old_port} + {new_port})...")
@@ -541,7 +701,7 @@ def migrate_node_ssh_port(cfg, new_port: int) -> bool:
         print(f"  [2/3] Verifying SSH connectivity on new port {new_port}...")
         new_port_ok = False
         for _ in range(3):
-            if probe_ssh_port(host, admin_user, new_port):
+            if probe_ssh_port(host, admin_user, new_port, **new_port_kwargs):
                 new_port_ok = True
                 break
             time.sleep(1)
@@ -561,14 +721,14 @@ def migrate_node_ssh_port(cfg, new_port: int) -> bool:
     # Phase 3: Finalize single new port & update Fail2ban
     print(f"  [3/3] Closing old port {old_port} and updating Fail2ban to port {new_port}...")
     phase3_script = _build_ssh_port_apply_script([new_port], admin_user, update_fail2ban=True)
-    res3 = _run_remote_sudo_script(host, admin_user, new_port, phase3_script)
+    res3 = _run_remote_sudo_script(host, admin_user, new_port, phase3_script, **new_port_kwargs)
     if res3.returncode != 0:
         err = (res3.stderr or res3.stdout or "").strip()
         print(f"{RED}✗ Phase 3 finalization failed on port {new_port}: {err}{RESET}")
         return False
 
     close_ssh_mux(cfg)
-    if not probe_ssh_port(host, admin_user, new_port):
+    if not probe_ssh_port(host, admin_user, new_port, **new_port_kwargs):
         print(f"{RED}✗ Final verification on port {new_port} failed!{RESET}")
         return False
 
@@ -591,8 +751,12 @@ def migrate_node_ssh_key(cfg, new_key_spec: str, replace_existing: bool = False)
         return False
 
     pub_content = pub_path.read_text().strip()
-    if not re.match(r"^(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+)\s+\S+", pub_content):
-        print(f"{RED}✗ File does not contain a valid OpenSSH public key: {pub_path}{RESET}")
+    if (
+        "\n" in pub_content
+        or "\r" in pub_content
+        or not re.fullmatch(r"(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+)\s+[A-Za-z0-9+/=]+(?:\s+[^\r\n]+)?", pub_content)
+    ):
+        print(f"{RED}✗ File does not contain a single valid OpenSSH public key line: {pub_path}{RESET}")
         return False
 
     host = cfg["SERVER_IP"]
@@ -651,9 +815,13 @@ ADMIN_USER={user_q}
 PUB_KEY={key_q}
 SSH_DIR="/home/${{ADMIN_USER}}/.ssh"
 AUTH_KEYS="${{SSH_DIR}}/authorized_keys"
-printf '%s\\n' "${{PUB_KEY}}" > "${{AUTH_KEYS}}"
-chmod 600 "${{AUTH_KEYS}}"
-chown "${{ADMIN_USER}}:${{ADMIN_USER}}" "${{AUTH_KEYS}}"
+TMP_KEYS="$(mktemp "${{SSH_DIR}}/.authorized_keys.XXXXXX")"
+trap 'rm -f "${{TMP_KEYS}}"' EXIT
+printf '%s\\n' "${{PUB_KEY}}" > "${{TMP_KEYS}}"
+chmod 600 "${{TMP_KEYS}}"
+chown "${{ADMIN_USER}}:${{ADMIN_USER}}" "${{TMP_KEYS}}"
+mv -f "${{TMP_KEYS}}" "${{AUTH_KEYS}}"
+trap - EXIT
 """
         res_rep = _run_remote_sudo_script(host, admin_user, port, replace_script, identity_file=str(priv_path))
         if res_rep.returncode != 0:
@@ -725,7 +893,9 @@ def resolve_active_node(base_cfg, target_node_name=None):
 
 def get_ssh_mux_opts(cfg):
     """Return SSH multiplexing arguments tailored per node socket."""
-    node_socket = SSH_MUX_DIR / f"{cfg.get('NODE_NAME', 'default')}.sock"
+    mux_dir = _ensure_ssh_mux_dir()
+    safe_name = _safe_mux_node_name(cfg.get("NODE_NAME", "default"))
+    node_socket = mux_dir / f"{safe_name}.sock"
     return [
         "-o", "ControlMaster=auto",
         "-o", f"ControlPath={node_socket}",
@@ -758,7 +928,7 @@ def run_ssh(cfg, remote_cmd, interactive=False, capture=False, check=True, input
 
     res = subprocess.run(
         ssh_cmd,
-        text=True,
+        text=not isinstance(input_text, bytes),
         input=input_text,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
@@ -864,13 +1034,14 @@ def ensure_ssh_login_and_key(cfg) -> bool:
     boot_user = cfg.get("BOOTSTRAP_USER", "root")
     boot_port = str(cfg.get("BOOTSTRAP_PORT", 22))
     mux_opts = get_ssh_mux_opts(cfg)
+    id_opts = get_ssh_identity_opts(cfg)
 
     print(f"==> Verifying SSH login to {GOLD}{cfg.get('NODE_NAME', host)}{RESET} ({CYAN}{host}{RESET})...")
 
     # 1. Check if already hardened and reachable on SSH_PORT with SSH key
     hardened_check = subprocess.run(
         [
-            "ssh", *mux_opts,
+            "ssh", *mux_opts, *id_opts,
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new",
             "-p", ssh_port,
@@ -888,7 +1059,7 @@ def ensure_ssh_login_and_key(cfg) -> bool:
     # 2. Check if bootstrap port already accepts our SSH key without password
     boot_check = subprocess.run(
         [
-            "ssh",
+            "ssh", *id_opts,
             "-o", "ConnectTimeout=5",
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new",
@@ -904,7 +1075,10 @@ def ensure_ssh_login_and_key(cfg) -> bool:
         print(f"{GREEN}✓ Bootstrap SSH key login verified ({boot_user}@{host}:{boot_port}).{RESET}")
         return True
 
-    # 3. Fresh VPS: copy local SSH public key to bootstrap user (prompts for root password once)
+    # 3. Fresh VPS: verify SSH host key fingerprint before prompting for initial root password
+    if not _verify_and_pin_bootstrap_host_key(host, int(boot_port)):
+        return False
+
     pub_key_path = ensure_local_ssh_key(cfg.get("SSH_KEY") or cfg.get("LOCAL_SSH_PUBKEY"))
     pub_key_content = pub_key_path.read_text().strip()
     print(
@@ -923,7 +1097,7 @@ def ensure_ssh_login_and_key(cfg) -> bool:
         [
             "ssh",
             "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "StrictHostKeyChecking=yes",
             "-p", boot_port,
             f"{boot_user}@{host}",
             remote_install_key_cmd,
@@ -936,10 +1110,10 @@ def ensure_ssh_login_and_key(cfg) -> bool:
     # Verify passwordless login now works
     verify_res = subprocess.run(
         [
-            "ssh",
+            "ssh", *id_opts,
             "-o", "ConnectTimeout=5",
             "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "StrictHostKeyChecking=yes",
             "-p", boot_port,
             f"{boot_user}@{host}",
             "echo PONG",
@@ -1151,58 +1325,99 @@ def cmd_verify(cfg):
 
 
 def cmd_update_node(cfg):
-    """Upload latest bover CLI and helper to the targeted cattle node."""
+    """Upload latest bover CLI and helper to the targeted cattle node via a private staging directory."""
     print(f"==> Uploading latest 'bover' CLI and helper to node {GOLD}{cfg.get('NODE_NAME')}{RESET} ({cfg['SERVER_IP']})...")
     mux_opts = get_ssh_mux_opts(cfg)
     id_opts = get_ssh_identity_opts(cfg)
-    scp_cmd = [
-        "scp",
-        *mux_opts,
-        *id_opts,
-        "-P", str(cfg["SSH_PORT"]),
-        str(BASE_DIR / "scripts" / "bover-cli.py"),
-        f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:/tmp/bover-cli.py",
-    ]
-    subprocess.run(scp_cmd, check=True)
+    stage_dir = f"/tmp/lamo-update-{secrets.token_hex(8)}"
+    stage_q = shlex.quote(stage_dir)
+    run_ssh(cfg, f"umask 077 && mkdir -m 0700 -- {stage_q}")
 
-    wrapper_cmd = (
-        "sudo mkdir -p /usr/local/lib/bover && "
-        "sudo cp /tmp/bover-cli.py /usr/local/lib/bover/bover_cli.py && "
-        "sudo python3 -m compileall -f -q /usr/local/lib/bover && "
-        "sudo chmod -R 755 /usr/local/lib/bover && "
-        "printf '#!/usr/bin/env python3\\nimport sys\\nsys.path.insert(0, \"/usr/local/lib/bover\")\\nfrom bover_cli import main\\nif __name__ == \"__main__\":\\n    main()\\n' | sudo tee /usr/local/bin/bover >/dev/null && "
-        "sudo chmod 755 /usr/local/bin/bover && "
-    )
-
-    helper_path = BASE_DIR / "scripts" / "bover-helper.sh"
-    if helper_path.exists():
-        scp_helper = [
+    try:
+        scp_cmd = [
             "scp",
             *mux_opts,
             *id_opts,
             "-P", str(cfg["SSH_PORT"]),
-            str(helper_path),
-            f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:/tmp/bover-helper.sh",
+            "--",
+            str(BASE_DIR / "scripts" / "bover-cli.py"),
+            f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/bover-cli.py",
         ]
-        subprocess.run(scp_helper, check=True)
-        remote_install = (
-            wrapper_cmd +
-            "sudo cp /tmp/bover-helper.sh /usr/local/bin/bover-helper && "
-            "sudo chmod 755 /usr/local/bin/bover-helper && "
-            "sudo chown root:root /usr/local/bin/bover-helper && "
-            "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
-            "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl && "
-            "rm -f /tmp/bover-cli.py /tmp/bover-helper.sh"
+        subprocess.run(scp_cmd, check=True)
+
+        cli_staged = shlex.quote(f"{stage_dir}/bover-cli.py")
+        helper_staged = shlex.quote(f"{stage_dir}/bover-helper.sh")
+        wrapper_cmd = (
+            "sudo mkdir -p /usr/local/lib/bover && "
+            f"sudo cp -- {cli_staged} /usr/local/lib/bover/bover_cli.py && "
+            "sudo python3 -m compileall -f -q /usr/local/lib/bover && "
+            "sudo chmod -R 755 /usr/local/lib/bover && "
+            "printf '#!/usr/bin/env python3\\nimport sys\\nsys.path.insert(0, \"/usr/local/lib/bover\")\\nfrom bover_cli import main\\nif __name__ == \"__main__\":\\n    main()\\n' | sudo tee /usr/local/bin/bover >/dev/null && "
+            "sudo chmod 755 /usr/local/bin/bover && "
         )
-    else:
-        remote_install = (
-            wrapper_cmd +
-            "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
-            "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl && "
-            "rm -f /tmp/bover-cli.py"
-        )
-    run_ssh(cfg, remote_install)
+
+        helper_path = BASE_DIR / "scripts" / "bover-helper.sh"
+        if helper_path.exists():
+            scp_helper = [
+                "scp",
+                *mux_opts,
+                *id_opts,
+                "-P", str(cfg["SSH_PORT"]),
+                "--",
+                str(helper_path),
+                f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/bover-helper.sh",
+            ]
+            subprocess.run(scp_helper, check=True)
+            remote_install = (
+                wrapper_cmd +
+                f"sudo cp -- {helper_staged} /usr/local/bin/bover-helper && "
+                "sudo chmod 755 /usr/local/bin/bover-helper && "
+                "sudo chown root:root /usr/local/bin/bover-helper && "
+                "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
+                "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
+            )
+        else:
+            remote_install = (
+                wrapper_cmd +
+                "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
+                "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
+            )
+        run_ssh(cfg, remote_install)
+    finally:
+        run_ssh(cfg, f"rm -rf -- {stage_q}", check=False)
     print(f"{GREEN}✓ 'bover' CLI and helper successfully updated on node '{cfg.get('NODE_NAME')}'.{RESET}")
+
+
+def cmd_harden_node(cfg, dry_run=False):
+    """Run zero-downtime, idempotent host-hardening migration on an existing deployed node."""
+    mode_lbl = f"{GOLD}DRY-RUN{RESET}" if dry_run else f"{GREEN}APPLY{RESET}"
+    print(f"==> Running host hardening migration ({mode_lbl}) on node {GOLD}{cfg.get('NODE_NAME')}{RESET} ({cfg['SERVER_IP']})...")
+    harden_script = BASE_DIR / "scripts" / "harden-node.sh"
+    if not harden_script.exists():
+        print(f"{RED}ERROR: Missing hardening script: {harden_script}{RESET}")
+        sys.exit(1)
+
+    mux_opts = get_ssh_mux_opts(cfg)
+    id_opts = get_ssh_identity_opts(cfg)
+    stage_dir = f"/tmp/lamo-harden-{secrets.token_hex(8)}"
+    stage_q = shlex.quote(stage_dir)
+    run_ssh(cfg, f"umask 077 && mkdir -m 0700 -- {stage_q}")
+    try:
+        scp_cmd = [
+            "scp", *mux_opts, *id_opts,
+            "-P", str(cfg["SSH_PORT"]),
+            "--", str(harden_script),
+            f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/harden-node.sh",
+        ]
+        subprocess.run(scp_cmd, check=True)
+        remote_script = shlex.quote(f"{stage_dir}/harden-node.sh")
+        dry_arg = "1" if dry_run else "0"
+        run_ssh(
+            cfg,
+            f"chmod 0700 -- {remote_script} && sudo -- {remote_script} {shlex.quote(str(cfg['ADMIN_USER']))} {dry_arg}",
+        )
+    finally:
+        run_ssh(cfg, f"rm -rf -- {stage_q}", check=False)
 
 
 def cmd_node_stats(cfg):
@@ -1596,9 +1811,47 @@ def cmd_node_action(base_cfg, args):
     elif action == "secret":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
         command = ["sudo", "-n", "/usr/local/bin/bover", "secret", args.secret_action]
-        if args.secret_action in ("status", "set"):
+        if args.secret_action in ("status", "set", "backup", "restore"):
             command += [args.scope, args.name]
+        if args.secret_action == "backup":
+            destination = Path(args.output).expanduser()
+            if destination.exists():
+                raise SystemExit("Backup output already exists")
+            command += ["--recipient", args.recipient]
+            archive = run_ssh(cfg, shlex.join(command), capture=True)
+            if not (archive.startswith("-----BEGIN AGE ENCRYPTED FILE-----\n") and
+                    archive.endswith("\n-----END AGE ENCRYPTED FILE-----")):
+                raise SystemExit("The node did not return an armored age archive")
+            pending = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=destination.parent,
+                                                 prefix=f".{destination.name}.", delete=False) as output:
+                    pending = Path(output.name)
+                    output.write(archive + "\n")
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.link(pending, destination)
+            finally:
+                if pending is not None:
+                    pending.unlink(missing_ok=True)
+            print(f"Encrypted backup saved to {destination}")
+            return
         secret = None
+        if args.secret_action == "restore":
+            archive = Path(args.archive).expanduser()
+            if not archive.is_file() or archive.stat().st_size > 128 * 1024:
+                raise SystemExit("Expected an encrypted backup file of at most 128 KiB")
+            if not shutil.which("age"):
+                raise SystemExit("Install age with native post-quantum support on the recovery machine")
+            decrypted = subprocess.run(
+                ["age", "--decrypt", "--identity", str(Path(args.identity).expanduser()), str(archive)],
+                stdout=subprocess.PIPE,
+            )
+            if decrypted.returncode != 0:
+                raise SystemExit("Backup authentication failed; no secret was sent")
+            secret = decrypted.stdout
+            if not secret or len(secret) > 65536 or b"\x00" in secret:
+                raise SystemExit("The archive does not contain a valid managed secret")
         if getattr(args, "prompt", False):
             if not sys.stdin.isatty():
                 raise SystemExit("--prompt requires a terminal")
@@ -1641,6 +1894,9 @@ def cmd_node_action(base_cfg, args):
     elif action in ("update", "update-node"):
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
         cmd_update_node(cfg)
+    elif action == "harden":
+        cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_name", None) or getattr(args, "target_node", None))
+        cmd_harden_node(cfg, dry_run=getattr(args, "dry_run", False))
     elif action == "use":
         target = args.target_name
         if target not in reg.get("nodes", {}):
@@ -1828,26 +2084,26 @@ def cmd_app_action(base_cfg, args):
         run_ssh(cfg, "sudo -u bover bover autodeploy")
     elif action == "add":
         if args.repo and (args.domain or args.port):
-            cmd_parts = [f"sudo -u bover bover add {args.repo}"]
+            cmd_parts = [f"sudo -u bover bover add {shlex.quote(str(args.repo))}"]
             if getattr(args, "domain", None):
-                cmd_parts.append(f"--domain {args.domain}")
+                cmd_parts.append(f"--domain {shlex.quote(str(args.domain))}")
             if getattr(args, "port", None):
-                cmd_parts.append(f"--port {args.port}")
+                cmd_parts.append(f"--port {int(args.port)}")
             if getattr(args, "branch", None):
-                cmd_parts.append(f"--branch {args.branch}")
+                cmd_parts.append(f"--branch {shlex.quote(str(args.branch))}")
             if getattr(args, "cpu", None):
-                cmd_parts.append(f"--cpu {args.cpu}")
+                cmd_parts.append(f"--cpu {shlex.quote(str(args.cpu))}")
             if getattr(args, "memory", None):
-                cmd_parts.append(f"--memory {shlex.quote(args.memory)}")
+                cmd_parts.append(f"--memory {shlex.quote(str(args.memory))}")
             if getattr(args, "type", None) and args.type != "auto":
-                cmd_parts.append(f"--type {args.type}")
+                cmd_parts.append(f"--type {shlex.quote(str(args.type))}")
             if getattr(args, "redirect", None):
-                cmd_parts.append(f"--redirect {shlex.quote(args.redirect)}")
+                cmd_parts.append(f"--redirect {shlex.quote(str(args.redirect))}")
             if getattr(args, "data_dir", None):
-                cmd_parts.append(f"--data-dir {shlex.quote(args.data_dir)}")
+                cmd_parts.append(f"--data-dir {shlex.quote(str(args.data_dir))}")
             run_ssh(cfg, " ".join(cmd_parts))
         elif args.repo:
-            run_ssh(cfg, f"sudo -u bover bover add {args.repo}", interactive=True)
+            run_ssh(cfg, f"sudo -u bover bover add {shlex.quote(str(args.repo))}", interactive=True)
         else:
             run_ssh(cfg, "sudo -u bover bover add", interactive=True)
     elif action in ("remove", "rm", "destroy"):
@@ -1947,7 +2203,11 @@ def cmd_telegram(base_cfg, args):
     cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
     action = getattr(args, "action", None)
     if getattr(args, "token", None) and getattr(args, "chat_id", None):
-        run_ssh(cfg, f"sudo -u bover bover telegram --token {shlex.quote(args.token)} --chat-id {shlex.quote(args.chat_id)} --test")
+        run_ssh(
+            cfg,
+            f"sudo -u bover bover telegram --token-stdin --chat-id {shlex.quote(str(args.chat_id))} --test",
+            input_text=f"{args.token}\n",
+        )
     elif getattr(args, "send", None) or action == "send":
         msg = getattr(args, "send", None) or getattr(args, "message", None) or "Test alert from lamo"
         run_ssh(cfg, f"sudo -u bover bover telegram --send {shlex.quote(msg)}")
@@ -2079,16 +2339,25 @@ Examples:
     n_step_p.add_argument("--force", "-f", action="store_true", help="Force execution")
     n_step_p.add_argument("--skip-verify", action="store_true", help="Skip automatic post-step E2E verification")
     node_sub.add_parser("update", aliases=["update-node"], help="Push latest 'bover' CLI and gateway templates to node")
+    n_harden_p = node_sub.add_parser("harden", help="Apply idempotent zero-downtime host security migrations on an existing node")
+    n_harden_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
+    n_harden_p.add_argument("--dry-run", action="store_true", help="Preview host hardening changes without modifying the server")
     n_caddy_p = node_sub.add_parser("caddy", help="Manage central Caddy reverse proxy gateway")
     n_caddy_p.add_argument("action", choices=["status", "stats", "reload", "logs", "dns-prepare", "dns-install"], default="status", nargs="?")
     n_secret = node_sub.add_parser("secret", help="Manage node-encrypted credentials")
     n_secret_commands = n_secret.add_subparsers(dest="secret_action", required=True)
-    for secret_action in ("set", "status"):
+    for secret_action in ("set", "status", "backup", "restore"):
         op = n_secret_commands.add_parser(secret_action)
         op.add_argument("scope")
         op.add_argument("name")
         if secret_action == "set":
             op.add_argument("--prompt", action="store_true", help="Read from a hidden terminal prompt")
+        elif secret_action == "backup":
+            op.add_argument("--recipient", required=True)
+            op.add_argument("--output", required=True)
+        elif secret_action == "restore":
+            op.add_argument("--archive", required=True)
+            op.add_argument("--identity", required=True)
     n_secret_commands.add_parser("install")
     use_p = node_sub.add_parser("use", help="Switch default active server node")
     use_p.add_argument("target_name", help="Node name to make active")

@@ -63,10 +63,17 @@ DISK_PCT=$(df -h / | awk 'NR==2 {print $5}')
 # IP
 PRIMARY_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7}' | head -n1 || echo "unknown")
 
-# Container engine status (Docker or Podman) - read pre-sampled summary first to avoid blocking SSH handshake
-if [ -r /opt/apps/.docker-summary.env ]; then
-    . /opt/apps/.docker-summary.env
-    DOCKER_INFO="${C_GREEN}${RUNNING_CONTAINERS:-0} running${C_RESET} (${TOTAL_CONTAINERS:-0} total)"
+# Container engine status (Docker or Podman) - parse pre-sampled numeric summary safely (NEVER source as root)
+if [ -f /opt/apps/.docker-summary.env ] && [ ! -L /opt/apps/.docker-summary.env ]; then
+    RUNNING_CONTAINERS=0
+    TOTAL_CONTAINERS=0
+    while IFS='=' read -r k v; do
+        case "$k" in
+            RUNNING_CONTAINERS) [[ "$v" =~ ^[0-9]+$ ]] && RUNNING_CONTAINERS="$v" ;;
+            TOTAL_CONTAINERS)   [[ "$v" =~ ^[0-9]+$ ]] && TOTAL_CONTAINERS="$v" ;;
+        esac
+    done < /opt/apps/.docker-summary.env
+    DOCKER_INFO="${C_GREEN}${RUNNING_CONTAINERS} running${C_RESET} (${TOTAL_CONTAINERS} total)"
 elif [ -S /var/run/docker.sock ]; then
     RUNNING_CONTAINERS=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
     TOTAL_CONTAINERS=$(docker ps -a -q 2>/dev/null | wc -l | tr -d ' ')
@@ -144,12 +151,16 @@ set_bash_prompt() {
     local GIT_INFO=""
     local BRANCH
     BRANCH=$(git branch 2>/dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/\1/')
+    BRANCH="${BRANCH//[^a-zA-Z0-9._\/-]/}"
     if [ -n "$BRANCH" ]; then
         GIT_INFO=" \[\033[01;33m\](${BRANCH})\[\033[00m\]"
     fi
     PS1="${ERR_STATUS}\[\033[90m\][\t] ${UCOLOR}\u\[\033[00m\]@\[\033[01;36m\]\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]${GIT_INFO}\$ "
 }
-PROMPT_COMMAND=set_bash_prompt
+case ";${PROMPT_COMMAND:-};" in
+    *";set_bash_prompt;"*) ;;
+    *) PROMPT_COMMAND="${PROMPT_COMMAND:+${PROMPT_COMMAND}; }set_bash_prompt" ;;
+esac
 
 # Useful system & Docker aliases
 alias ll='ls -lah --color=auto --group-directories-first'

@@ -162,6 +162,7 @@ ClientAliveCountMax 2
 
 # Forwarding controls
 X11Forwarding no
+PermitUserRC no
 AllowTcpForwarding yes
 AllowAgentForwarding no
 
@@ -186,45 +187,64 @@ fi
 systemctl restart ssh
 
 # ------------------------------------------------------------------------------
-# 3. CIS DOCKER BENCHMARK HARDENING
+# 3. CIS CONTAINER RUNTIME HARDENING (Docker CE & Podman parity)
 # ------------------------------------------------------------------------------
-echo "==> [09.8] CIS: Applying CIS Docker Benchmark daemon controls..."
-mkdir -p /etc/docker
+if systemctl list-unit-files docker.service 2>/dev/null | grep -q docker.service || command -v dockerd >/dev/null 2>&1; then
+    echo "==> [09.8] CIS: Applying CIS Docker Benchmark daemon controls (atomic merge)..."
+    mkdir -p /etc/docker
+    chmod 0700 /etc/docker
+    chown root:root /etc/docker
+    TMP_DAEMON_JSON="$(mktemp /etc/docker/.daemon.json.XXXXXX)"
+    python3 - /etc/docker/daemon.json "${TMP_DAEMON_JSON}" <<'PYEOF'
+import json, os, sys
+src, dst = sys.argv[1:3]
+data = {}
+if os.path.exists(src):
+    try:
+        with open(src) as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+    except Exception:
+        pass
+data.setdefault("log-driver", "json-file")
+data.setdefault("log-opts", {"max-size": "10m", "max-file": "3"})
+data["no-new-privileges"] = True
+data["live-restore"] = True
+data["userland-proxy"] = False
+data["icc"] = False
+ulimits = data.get("default-ulimits")
+if not isinstance(ulimits, dict):
+    ulimits = {}
+ulimits["nofile"] = {"Name": "nofile", "Hard": 64000, "Soft": 64000}
+ulimits["nproc"] = {"Name": "nproc", "Hard": 4096, "Soft": 4096}
+data["default-ulimits"] = ulimits
+with open(dst, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+    chmod 0600 "${TMP_DAEMON_JSON}"
+    chown root:root "${TMP_DAEMON_JSON}"
+    mv -f "${TMP_DAEMON_JSON}" /etc/docker/daemon.json
 
-cat <<EOF > /etc/docker/daemon.json
-{
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "10m",
-    "max-file": "3"
-  },
-  "no-new-privileges": true,
-  "live-restore": true,
-  "userland-proxy": false,
-  "icc": false,
-  "default-ulimits": {
-    "nofile": {
-      "Name": "nofile",
-      "Hard": 64000,
-      "Soft": 64000
-    },
-    "nproc": {
-      "Name": "nproc",
-      "Hard": 4096,
-      "Soft": 4096
-    }
-  }
-}
+    echo "==> [09.9] Applying CIS controls to Docker..."
+    if [[ -n "$(docker ps -q 2>/dev/null || true)" ]]; then
+        systemctl reload docker 2>/dev/null || systemctl restart docker
+    else
+        systemctl restart docker
+    fi
+elif command -v podman >/dev/null 2>&1; then
+    echo "==> [09.8] CIS: Applying Podman container hardening controls..."
+    mkdir -p /etc/containers/containers.conf.d
+    cat <<'EOF' > /etc/containers/containers.conf.d/99-lamo-hardening.conf
+[containers]
+no_new_privileges = true
+pids_limit = 256
+log_size_max = 10485760
 EOF
-
-# CIS: Permissions on Docker configuration files
-chmod 0600 /etc/docker/daemon.json
-chown root:root /etc/docker/daemon.json
-chmod 0700 /etc/docker
-chown root:root /etc/docker
-
-echo "==> [09.9] Restarting Docker to apply CIS controls..."
-systemctl restart docker
+    chmod 0644 /etc/containers/containers.conf.d/99-lamo-hardening.conf
+    systemctl restart podman.socket 2>/dev/null || true
+fi
 
 echo "=================================================================="
 echo " ==> [09] CIS Benchmark Hardening Applied Successfully!"

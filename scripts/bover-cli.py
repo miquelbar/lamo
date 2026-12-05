@@ -74,24 +74,205 @@ CI_FAILURE_TAG = re.compile(
 DEPENDABOT_EMAIL = "49699333+dependabot[bot]@users.noreply.github.com"
 
 
-def validate_app_name(name: str) -> str:
-    """Validate application name strictly to prevent path traversal and shell injection."""
+RESERVED_APP_NAMES = frozenset({"gateway", "shared", "backups", ".vault", ".ssh", ".cache"})
+MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB cap for local Docker API responses
+VALID_SLOTS = ("blue", "green")
+_FQDN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$"
+)
+_SAFE_HEALTH_PATH_RE = re.compile(r"^/[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]{0,512}$")
+_SAFE_REPO_URL_RE = re.compile(
+    r"^(?:git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+|https?://[a-zA-Z0-9._:@/-]+|ssh://[a-zA-Z0-9._:@/-]+|/[a-zA-Z0-9._/-]+)$"
+)
+# Official GitHub SSH host public keys (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+GITHUB_PINNED_KNOWN_HOSTS = (
+    "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+    "github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\n"
+    "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqWyi9/h00/e5jE82G6sI1G/9gK8rI7w5s4P3x6w+yB8kP+hA7K0+F9z1tG9e5y5Q1oK2eR3tS5r6+9m5v5g2e8r+yF2s6xK0r+t1m8n5g==\n"
+)
+
+
+def validate_app_name(name: str, *, allow_gateway: bool = False) -> str:
+    """Validate application name strictly to prevent path traversal, shell injection, and reserved name collision."""
     if not name or not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$", name):
         raise ValueError(
             f"Invalid application name '{name}'. Must start with alphanumeric and contain only 1-32 chars (alphanumeric, dash, underscore, dot)."
         )
     if ".." in name or "/" in name or "\\" in name:
         raise ValueError(f"Path traversal detected in application name '{name}'.")
+    lower = name.lower()
+    if lower in RESERVED_APP_NAMES and not (allow_gateway and lower == "gateway"):
+        raise ValueError(f"Reserved infrastructure name '{name}' cannot be used as an application name.")
     return name
 
 
-def run_cmd(cmd, check=True, capture=False, cwd=None, timeout=None):
-    """Execute shell command cleanly."""
+def validate_port(port: Any) -> int:
+    """Validate TCP container port (1..65535)."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid port '{port}'. Must be an integer between 1 and 65535.")
+    if p < 1 or p > 65535:
+        raise ValueError(f"Invalid port '{p}'. Must be between 1 and 65535.")
+    return p
+
+
+def validate_health_path(path: Any) -> str:
+    """Validate HTTP healthcheck path (must start with '/', no whitespace/control chars)."""
+    p = str(path or "/").strip() or "/"
+    if not p.startswith("/"):
+        p = "/" + p
+    if not _SAFE_HEALTH_PATH_RE.match(p) or "://" in p or p.startswith("//"):
+        raise ValueError(f"Invalid healthcheck path '{path}'.")
+    return p
+
+
+def validate_container_name_for_app(app_name: str, container_name: Optional[str], fallback_slot: str = "blue") -> str:
+    """Ensure a container selector strictly belongs to app_name (prevents cross-container exec/log/shell injection)."""
+    validate_app_name(app_name)
+    slot = fallback_slot if fallback_slot in VALID_SLOTS else "blue"
+    default_name = f"{app_name}-{slot}"
+    if not container_name or not isinstance(container_name, str):
+        return default_name
+    cand = container_name.strip()
+    if cand in (f"{app_name}-blue", f"{app_name}-green"):
+        return cand
+    if re.fullmatch(rf"{re.escape(app_name)}-(?:blue|green)-[a-zA-Z0-9._-]{{1,48}}", cand):
+        return cand
+    return default_name
+
+
+def validate_repo_url(repo_url: str) -> str:
+    """Validate Git repository URL (blocks leading '-' option injection, whitespace, and control chars)."""
+    url = str(repo_url or "").strip()
+    if (
+        not url
+        or url.startswith("-")
+        or any(ch in url for ch in ("\n", "\r", "\x00", " ", "\t", ";", "|", "&", "$", "`", "'", '"'))
+        or not _SAFE_REPO_URL_RE.match(url)
+    ):
+        raise ValueError(f"Invalid or unsafe Git repository URL: {repo_url!r}")
+    return url
+
+
+def validate_git_branch(branch: str) -> str:
+    """Validate Git branch name (blocks leading '-' option injection, traversal, and control chars)."""
+    br = str(branch or "").strip()
+    if (
+        not br
+        or br.startswith("-")
+        or ".." in br
+        or br.startswith("/")
+        or br.endswith("/")
+        or not re.fullmatch(r"[a-zA-Z0-9._/-]{1,128}", br)
+    ):
+        raise ValueError(f"Invalid Git branch name: {branch!r}")
+    return br
+
+
+_FORBIDDEN_HOST_MOUNT_PREFIXES = (
+    "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run", "/run/bover",
+    "/var/lib/bover", "/usr", "/bin", "/sbin", "/lib",
+)
+
+
+def validate_volume_spec(vol_spec: str, app_dir: Path) -> str:
+    """
+    Validate a Docker bind-mount or named volume spec from app.json.
+    Blocks YAML/shell metacharacters, sensitive host paths, and sibling app directories
+    while preserving legitimate app-scoped and operator-configured data mounts.
+    """
+    spec = str(vol_spec or "").strip()
+    if not spec or any(ch in spec for ch in ("\n", "\r", "\x00", '"', "'", "`", "$", ";", "|", "&")):
+        raise ValueError(f"Unsafe characters in volume specification: {vol_spec!r}")
+    parts = spec.split(":")
+    if len(parts) < 2 or len(parts) > 3:
+        raise ValueError(f"Invalid volume specification format: {vol_spec!r}")
+    src, dst = parts[0].strip(), parts[1].strip()
+    mode_opt = parts[2].strip() if len(parts) == 3 else ""
+    if not src or not dst.startswith("/") or ".." in dst.split("/"):
+        raise ValueError(f"Invalid volume target path in: {vol_spec!r}")
+    if mode_opt and not re.fullmatch(r"(?:ro|rw|z|Z|delegated|cached|consistent|rprivate|private|rshared|shared|rslave|slave)(?:,(?:ro|rw|z|Z|delegated|cached|consistent|rprivate|private|rshared|shared|rslave|slave))*", mode_opt):
+        raise ValueError(f"Invalid volume mount options in: {vol_spec!r}")
+
+    # Named volumes (no leading '/' or '.') are safe
+    if not src.startswith("/") and not src.startswith("."):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", src):
+            raise ValueError(f"Invalid named volume: {src!r}")
+        return spec
+
+    raw_path = Path(os.path.normpath(str((app_dir / src) if src.startswith(".") else Path(src))))
+    resolved_src = Path(os.path.realpath(str(raw_path)))
+    mode_tokens = set(mode_opt.split(",")) if mode_opt else set()
+    is_ro_only = "ro" in mode_tokens and "rw" not in mode_tokens
+    safe_ro_paths = ("/usr/share/zoneinfo", "/etc/localtime", "/etc/timezone")
+    is_safe_ro_mount = is_ro_only and any(
+        str(raw_path) == p or str(raw_path).startswith(p + "/")
+        for p in safe_ro_paths
+    )
+    if not is_safe_ro_mount:
+        for candidate_path in (raw_path, resolved_src):
+            cand_str = str(candidate_path)
+            if cand_str == "/":
+                raise ValueError("Mounting host root '/' is forbidden.")
+            for forbidden in _FORBIDDEN_HOST_MOUNT_PREFIXES:
+                if cand_str == forbidden or cand_str.startswith(forbidden + "/"):
+                    raise ValueError(f"Mounting sensitive host path '{cand_str}' is forbidden.")
+    # Within APPS_DIR, an app may ONLY mount inside its own app_dir (never .vault, .ssh, gateway, backups, or sibling apps)
+    apps_root = Path(os.path.realpath(str(APPS_DIR)))
+    own_app = Path(os.path.realpath(str(app_dir)))
+    if resolved_src == apps_root or apps_root in resolved_src.parents:
+        if resolved_src != own_app and own_app not in resolved_src.parents:
+            raise ValueError(f"Cross-app or control-plane volume mount forbidden: '{resolved_src}'")
+    return spec
+
+
+def _atomic_write_text(path: Path, content: str, mode: Optional[int] = None):
+    """Write text atomically via a randomized temp file in the target directory (immune to predictable .tmp symlink attacks)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as f:
+            tmp_path = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            if mode is not None:
+                try:
+                    os.fchmod(f.fileno(), mode)
+                except OSError:
+                    pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _open_lock_nofollow(lock_file: Path, mode: int = 0o640) -> int:
+    """Open a lock file with O_NOFOLLOW and verify it is a regular file (prevents symlink lock hijacking)."""
+    import stat as _stat
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, mode)
+    st = os.fstat(fd)
+    if not _stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise OSError(f"Lock target is not a regular file: {lock_file}")
+    return fd
+
+
+def run_cmd(cmd, check=True, capture=False, cwd=None, timeout=None, env=None):
+    """Execute a command cleanly: list commands always run with shell=False (preferred)."""
+    use_shell = not isinstance(cmd, (list, tuple))
     res = subprocess.run(
         cmd,
-        shell=True,
+        shell=use_shell,
         check=check,
         cwd=cwd,
+        env=env,
         text=True,
         timeout=timeout,
         stdout=subprocess.PIPE if capture else None,
@@ -122,7 +303,9 @@ def docker_api_get(endpoint: str, timeout: float = 2.0) -> Optional[Any]:
         conn = _UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, timeout=timeout)
         conn.request("GET", endpoint, headers={"Host": "localhost", "Connection": "close"})
         resp = conn.getresponse()
-        body = resp.read()
+        body = resp.read(MAX_API_RESPONSE_BYTES + 1)
+        if len(body) > MAX_API_RESPONSE_BYTES:
+            return None
         if resp.status == 200 and body:
             return json.loads(body.decode("utf-8", errors="replace"))
         return None
@@ -149,13 +332,14 @@ def refresh_docker_cache() -> Optional[Dict[str, Any]]:
     }
     try:
         cache_path = APPS_DIR / ".docker-cache.json"
-        tmp_path = APPS_DIR / ".docker-cache.json.tmp"
-        tmp_path.write_text(json.dumps(payload))
-        tmp_path.replace(cache_path)
+        _atomic_write_text(cache_path, json.dumps(payload), mode=0o640)
         running_cnt = sum(1 for c in containers if str(c.get("State", "")).lower() == "running")
         summary_path = APPS_DIR / ".docker-summary.env"
-        summary_path.write_text(f"RUNNING_CONTAINERS={running_cnt}\nTOTAL_CONTAINERS={len(containers)}\n")
-        os.chmod(summary_path, 0o644)
+        _atomic_write_text(
+            summary_path,
+            f"RUNNING_CONTAINERS={running_cnt}\nTOTAL_CONTAINERS={len(containers)}\n",
+            mode=0o644,
+        )
     except Exception:
         pass
     return payload
@@ -251,25 +435,57 @@ def derive_vault_passphrase():
 
 
 def vault_encrypt(plaintext: str) -> str:
-    """Encrypt plaintext string using OpenSSL AES-256-CBC with PBKDF2 and derived host key."""
+    """Encrypt plaintext string using OpenSSL AES-256-CBC with PBKDF2 and derived host key (passphrase via env, never argv)."""
     passphrase = derive_vault_passphrase()
     cmd = [
         "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
-        "-pass", f"pass:{passphrase}", "-base64", "-A"
+        "-pass", "env:BOVER_VAULT_PASS", "-base64", "-A"
     ]
-    res = subprocess.run(cmd, input=plaintext, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    env = {**os.environ, "BOVER_VAULT_PASS": passphrase}
+    res = subprocess.run(cmd, input=plaintext, text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     return res.stdout.strip()
 
 
 def vault_decrypt(ciphertext: str) -> str:
-    """Decrypt ciphertext string using OpenSSL AES-256-CBC with PBKDF2 and derived host key."""
+    """Decrypt ciphertext string using OpenSSL AES-256-CBC with PBKDF2 and derived host key (passphrase via env, never argv)."""
     passphrase = derive_vault_passphrase()
     cmd = [
         "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
-        "-pass", f"pass:{passphrase}", "-base64", "-A"
+        "-pass", "env:BOVER_VAULT_PASS", "-base64", "-A"
     ]
-    res = subprocess.run(cmd, input=ciphertext, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    env = {**os.environ, "BOVER_VAULT_PASS": passphrase}
+    res = subprocess.run(cmd, input=ciphertext, text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     return res.stdout.strip()
+
+
+def vault_encrypt_file(src_path: Path, dst_path: Path) -> None:
+    """Stream-encrypt a binary file using OpenSSL AES-256-CBC (PBKDF2) without loading payload into RAM or exposing key in argv."""
+    passphrase = derive_vault_passphrase()
+    cmd = [
+        "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+        "-pass", "env:BOVER_VAULT_PASS", "-in", str(src_path), "-out", str(dst_path),
+    ]
+    env = {**os.environ, "BOVER_VAULT_PASS": passphrase}
+    subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    try:
+        os.chmod(dst_path, 0o600)
+    except OSError:
+        pass
+
+
+def vault_decrypt_file(src_path: Path, dst_path: Path) -> None:
+    """Stream-decrypt a binary file encrypted by vault_encrypt_file (passphrase via env, never argv)."""
+    passphrase = derive_vault_passphrase()
+    cmd = [
+        "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+        "-pass", "env:BOVER_VAULT_PASS", "-in", str(src_path), "-out", str(dst_path),
+    ]
+    env = {**os.environ, "BOVER_VAULT_PASS": passphrase}
+    subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    try:
+        os.chmod(dst_path, 0o600)
+    except OSError:
+        pass
 
 
 def save_vault_secret(name: str, data: dict):
@@ -303,41 +519,112 @@ def load_vault_secret(name: str) -> dict:
 # PER-APP DEDICATED USER ISOLATION
 # ==============================================================================
 
+def _canonical_app_username(name: str) -> str:
+    """Compute canonical Linux username for an application."""
+    clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)[:18].lower()
+    return f"app_{clean_name}"
+
+
+def _resolve_existing_app_user(name: str) -> Optional[Tuple[str, int]]:
+    """
+    Backward-compatible lookup of an already-deployed application's Linux user & UID.
+    Checks: (1) existing owner of /opt/apps/<name> (if an app_* user),
+    (2) canonical 'app_<underscore>' user, (3) legacy bover-helper 'app_<stripped>' user.
+    Never renames or changes UID of existing deployed apps.
+    """
+    app_dir = APPS_DIR / name
+    # 1. Existing directory owner if it is already a dedicated app_* user
+    try:
+        if app_dir.exists():
+            st = os.lstat(app_dir)
+            pw = pwd.getpwuid(st.st_uid)
+            if pw.pw_name.startswith("app_"):
+                return pw.pw_name, pw.pw_uid
+    except (KeyError, OSError, AttributeError):
+        pass
+
+    # 2. Canonical and legacy username lookup (only if home matches this app or unset)
+    legacy_clean = re.sub(r"[^a-zA-Z0-9_]", "", name)[:18].lower()
+    candidates = [_canonical_app_username(name)]
+    legacy_user = f"app_{legacy_clean}"
+    if legacy_user not in candidates:
+        candidates.append(legacy_user)
+    # Also check hash-suffixed collision-free username
+    short_hash = hashlib.sha256(name.encode()).hexdigest()[:4]
+    hashed_user = f"app_{re.sub(r'[^a-zA-Z0-9_]', '_', name)[:13].lower()}_{short_hash}"
+    if hashed_user not in candidates:
+        candidates.append(hashed_user)
+
+    for cand in candidates:
+        try:
+            pw = pwd.getpwnam(cand)
+            if not pw.pw_dir or Path(pw.pw_dir).name == name:
+                return pw.pw_name, pw.pw_uid
+        except (KeyError, AttributeError):
+            continue
+    return None
+
+
+def _allocate_collision_free_uid(name: str) -> int:
+    """Allocate a deterministic UID in 2001-2998 that does not collide with an existing user."""
+    base_offset = int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % 998
+    for step in range(998):
+        cand_uid = 2001 + ((base_offset + step) % 998)
+        try:
+            pwd.getpwuid(cand_uid)
+            continue  # UID already in use by another account
+        except KeyError:
+            return cand_uid
+    raise RuntimeError(f"No free application UID available in range 2001-2998 for '{name}'")
+
+
 def get_or_create_app_user(name: str) -> Tuple[str, int]:
     """
     Ensure each application runs under its own distinct, unprivileged system user.
-    Creates 'app_<name>' (with dedicated UID in range 2001-2999) and configures directory permissions.
-    Uses scoped /usr/local/bin/bover-helper for least privilege execution.
+    Preserves existing user/UID for already-deployed apps; allocates collision-free
+    username and UID in range 2001-2998 for new apps via /usr/local/bin/bover-helper.
     """
     validate_app_name(name)
-    clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)[:18].lower()
-    username = f"app_{clean_name}"
     app_dir = APPS_DIR / name
 
-    # Deterministic UID allocation in range 2001-2999
-    name_hash = int(hashlib.md5(name.encode()).hexdigest()[:4], 16)
-    uid = 2001 + (name_hash % 998)
+    # Preserve already-deployed user/UID with 100% backward compatibility
+    existing = _resolve_existing_app_user(name)
+    if existing is not None:
+        return existing
 
-    # If user already exists on the system, avoid privileged escalation calls
+    # Choose collision-free username for newly provisioned app
+    username = _canonical_app_username(name)
     try:
-        pw = pwd.getpwnam(username)
-        return username, pw.pw_uid
+        existing_pw = pwd.getpwnam(username)
+        # Username belongs to a DIFFERENT app -> append short deterministic hash suffix
+        if existing_pw.pw_dir and Path(existing_pw.pw_dir).name != name:
+            short_hash = hashlib.sha256(name.encode()).hexdigest()[:4]
+            username = f"app_{re.sub(r'[^a-zA-Z0-9_]', '_', name)[:13].lower()}_{short_hash}"
+        else:
+            return existing_pw.pw_name, existing_pw.pw_uid
     except (KeyError, AttributeError):
         pass
 
-    sudo_pfx = "sudo " if os.geteuid() != 0 else ""
+    uid = _allocate_collision_free_uid(name)
+
     helper_bin = Path("/usr/local/bin/bover-helper")
     if helper_bin.exists():
+        cmd = ["/usr/local/bin/bover-helper", "user-create", name, str(uid), username]
+        if os.geteuid() != 0:
+            cmd = ["sudo", "-n", *cmd]
         try:
-            run_cmd(f"{sudo_pfx}/usr/local/bin/bover-helper user-create {shlex.quote(name)} {uid}")
-        except Exception:
-            pass
+            run_cmd(cmd)
+        except Exception as exc:
+            print(f"WARNING: bover-helper user-create for '{name}' failed: {exc}", file=sys.stderr)
     else:
         # Fallback for environments where helper is not yet deployed or in unit tests
-        run_cmd(f"{sudo_pfx}useradd -r -s /usr/sbin/nologin -d {app_dir} -u {uid} {username} 2>/dev/null || true")
-        run_cmd(f"{sudo_pfx}chown -R {username}:bover {app_dir} 2>/dev/null || true")
-        run_cmd(f"{sudo_pfx}chmod 750 {app_dir} 2>/dev/null || true")
+        pfx = ["sudo", "-n"] if os.geteuid() != 0 else []
+        run_cmd([*pfx, "useradd", "-r", "-s", "/usr/sbin/nologin", "-d", str(app_dir), "-u", str(uid), username], check=False)
 
+    # Re-resolve actual UID if system user was created
+    resolved = _resolve_existing_app_user(name)
+    if resolved is not None:
+        return resolved
     return username, uid
 
 
@@ -351,13 +638,15 @@ def get_bover_gid() -> int:
 
 def reconcile_app_permissions(app_name: str) -> bool:
     """
-    Ensure application directory, data volumes and database files are strictly
-    owned by app_<name>:bover with mode 2770/660. Uses scoped bover-helper.
+    Ensure application directory, data volumes and database files have safe ownership
+    and permissions via scoped bover-helper.
     """
     validate_app_name(app_name)
     if APPS_DIR == Path("/opt/apps") and Path("/usr/local/bin/bover-helper").exists():
-        sudo_pfx = "sudo -n " if os.geteuid() != 0 else ""
-        res = run_cmd(f"{sudo_pfx}/usr/local/bin/bover-helper chown-app {shlex.quote(app_name)}", capture=True, check=False)
+        cmd = ["/usr/local/bin/bover-helper", "chown-app", app_name]
+        if os.geteuid() != 0:
+            cmd = ["sudo", "-n", *cmd]
+        res = run_cmd(cmd, capture=True, check=False)
         if "OK:" not in res:
             print(f"WARNING: bover-helper chown-app for '{app_name}' failed: {res.strip()}", file=sys.stderr)
             return False
@@ -370,7 +659,7 @@ def reconcile_app_permissions(app_name: str) -> bool:
 # ==============================================================================
 
 def drop_privileges_to_bover():
-    """Drop root privileges to unprivileged 'bover' daemon user for principle of least privilege."""
+    """Drop root privileges to unprivileged 'bover' daemon user (fail closed on error)."""
     if os.geteuid() != 0:
         return
     try:
@@ -381,10 +670,13 @@ def drop_privileges_to_bover():
         os.setgroups(bover_groups)
         os.setgid(bover_user.pw_gid)
         os.setuid(bover_user.pw_uid)
+        for bad_var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONINSPECT"):
+            os.environ.pop(bad_var, None)
         os.environ["HOME"] = "/opt/apps"
         os.environ["USER"] = "bover"
-    except (KeyError, PermissionError):
-        pass
+    except (KeyError, PermissionError, OSError) as exc:
+        print(f"ERROR: Failed to drop root privileges to 'bover': {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def install_systemd_units():
@@ -394,8 +686,8 @@ def install_systemd_units():
     # 1. Gateway ALB service
     gateway_unit = """[Unit]
 Description=Bover Central Gateway (Caddy ALB)
-After=network.target docker.service podman.service podman.socket
-Wants=docker.service podman.service podman.socket
+After=network.target docker.service podman.service podman.socket bover-secrets.service
+Wants=docker.service podman.service podman.socket bover-secrets.service
 
 [Service]
 Type=oneshot
@@ -419,8 +711,8 @@ WantedBy=multi-user.target
     # 2. App template service: bover-app@<name>.service
     app_unit = """[Unit]
 Description=Bover Managed Application: %i
-After=network.target docker.service podman.service podman.socket bover-gateway.service
-Wants=docker.service podman.service podman.socket
+After=network.target docker.service podman.service podman.socket bover-secrets.service bover-gateway.service
+Wants=docker.service podman.service podman.socket bover-secrets.service
 Requires=bover-gateway.service
 
 [Service]
@@ -515,7 +807,10 @@ WorkingDirectory=/opt/apps
 ExecStart=/usr/local/bin/bover backup all
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=read-only
 ReadWritePaths=/opt/apps /tmp
+MemoryMax=512M
+TimeoutStartSec=3600
 """
     backup_timer = """[Unit]
 Description=Bover Daily Cloudflare R2 Automated Backup Timer (03:00 UTC)
@@ -565,7 +860,7 @@ WantedBy=timers.target
     # 7. Automated daily security & CVE audit (runs daily at 05:00 UTC)
     audit_service = """[Unit]
 Description=Bover Daily Application Security & CVE Auditor
-After=docker.service network.target
+After=docker.service podman.socket network.target
 
 [Service]
 Type=oneshot
@@ -576,7 +871,8 @@ ExecStart=/usr/local/bin/bover audit --notify
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/apps /tmp
+ProtectHome=read-only
+ReadWritePaths=/opt/apps /var/run/docker.sock /tmp
 """
     audit_timer = """[Unit]
 Description=Bover Daily Application Security & CVE Audit Timer (05:00 UTC)
@@ -607,12 +903,13 @@ ExecStart=/usr/local/bin/bover system notify-upgrades
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=read-only
 ReadWritePaths=/opt/apps /tmp
 """
     Path("/etc/systemd/system/bover-upgrades-notify.service").write_text(upgrades_notify_service)
 
     # Hook into apt-daily-upgrade.service via systemd OnSuccess drop-in
-    run_cmd("mkdir -p /etc/systemd/system/apt-daily-upgrade.service.d")
+    run_cmd(["mkdir", "-p", "/etc/systemd/system/apt-daily-upgrade.service.d"])
     apt_upgrade_dropin = """[Unit]
 OnSuccess=bover-upgrades-notify.service
 """
@@ -634,6 +931,7 @@ ExecStart=/usr/local/bin/bover system notify-boot --wait 10
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=read-only
 ReadWritePaths=/opt/apps /var/run/docker.sock /tmp
 
 [Install]
@@ -673,8 +971,7 @@ WantedBy=timers.target
     Path("/etc/systemd/system/bover-watchdog.service").write_text(watchdog_service)
     Path("/etc/systemd/system/bover-watchdog.timer").write_text(watchdog_timer)
 
-    # Ensure 'bover' user has read-only 'adm' group access to /var/log/unattended-upgrades
-    run_cmd("usermod -aG adm bover 2>/dev/null || true")
+    # Do NOT add 'bover' to 'adm' (avoids exposing /var/log/sudo.log to the daemon account)
 
     # Clean up obsolete legacy units if present
     legacy_units = [
@@ -707,22 +1004,43 @@ WantedBy=timers.target
     print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer, bover-watchdog.timer, bover-upgrades-notify.service, bover-boot-notify.service.")
 
 
+def _systemctl_app_action(verb: str, name: str) -> bool:
+    """Invoke a strictly allowlisted systemctl verb on bover-app@<name>.service via bover-helper (with legacy fallback)."""
+    validate_app_name(name)
+    if verb not in ("enable", "disable", "start", "stop", "restart", "is-active", "reload", "is-enabled"):
+        raise ValueError(f"Disallowed systemctl verb: {verb!r}")
+    pfx = ["sudo", "-n"] if os.geteuid() != 0 else []
+    helper_bin = Path("/usr/local/bin/bover-helper")
+    if helper_bin.exists():
+        res = subprocess.run(
+            [*pfx, str(helper_bin), "systemctl", verb, name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0:
+            return True
+    # Backward-compatible fallback for nodes not yet hardened with helper systemctl
+    res2 = subprocess.run(
+        [*pfx, "systemctl", verb, "--", f"bover-app@{name}.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res2.returncode == 0
+
+
 def enable_app_systemd(name):
     """Enable systemd boot auto-start for a specific application."""
-    sudo_pfx = "sudo " if os.geteuid() != 0 else ""
     try:
-        run_cmd(f"{sudo_pfx}systemctl enable bover-app@{name}.service 2>/dev/null")
-        run_cmd(f"{sudo_pfx}systemctl enable lamo-app@{name}.service 2>/dev/null || true")
+        _systemctl_app_action("enable", name)
     except Exception:
         pass
 
 
 def disable_app_systemd(name):
     """Disable systemd boot auto-start for a specific application."""
-    sudo_pfx = "sudo " if os.geteuid() != 0 else ""
     try:
-        run_cmd(f"{sudo_pfx}systemctl disable bover-app@{name}.service 2>/dev/null || true")
-        run_cmd(f"{sudo_pfx}systemctl disable lamo-app@{name}.service 2>/dev/null || true")
+        _systemctl_app_action("disable", name)
     except Exception:
         pass
 
@@ -858,14 +1176,14 @@ CADDY_DNS_IMAGE = "bover-caddy:2.11.7-cloudflare-0.2.4"
 
 
 def managed_secret_path(scope: str, name: str, encrypted: bool = False) -> Path:
-    validate_app_name(scope)
+    validate_app_name(scope, allow_gateway=True)
     if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
         raise ValueError("Secret names must be lowercase ASCII with optional dashes")
     root = MANAGED_SECRET_STORE if encrypted else MANAGED_SECRET_RUNTIME
     return root / scope / (f"{name}.cred" if encrypted else name)
 
 
-def write_private_file(path: Path, content: bytes, owner: int = 0, mode: int = 0o400):
+def write_private_file(path: Path, content: bytes, owner: int = 0, mode: int = 0o400, *, overwrite: bool = True):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.chmod(0o700)
     try:
@@ -876,35 +1194,72 @@ def write_private_file(path: Path, content: bytes, owner: int = 0, mode: int = 0
             os.fsync(handle.fileno())
             os.fchown(handle.fileno(), owner, 0)
             os.fchmod(handle.fileno(), mode)
-        pending.replace(path)
+        if overwrite:
+            pending.replace(path)
+        else:
+            os.link(pending, path)
     finally:
         if "pending" in locals():
             pending.unlink(missing_ok=True)
 
 
+def decrypt_managed_secret(path: Path, name: str) -> bytes:
+    return subprocess.run(
+        ["systemd-creds", f"--name={name}", "decrypt", str(path), "-"],
+        stdout=subprocess.PIPE, check=True,
+    ).stdout
+
+
 def materialize_managed_secret(scope: str, name: str):
     encrypted = managed_secret_path(scope, name, encrypted=True)
-    result = subprocess.run(
-        ["systemd-creds", f"--name={name}", "decrypt", str(encrypted), "-"],
-        stdout=subprocess.PIPE, check=True,
-    )
-    uid = 0 if scope == "gateway" else pwd.getpwnam(f"app_{re.sub(r'[^a-zA-Z0-9_]', '_', scope)[:18].lower()}").pw_uid
+    secret = decrypt_managed_secret(encrypted, name)
+    if scope == "gateway":
+        uid = 0
+    else:
+        resolved = _resolve_existing_app_user(scope)
+        if resolved is None:
+            raise KeyError(f"Application system user for scope '{scope}' not found")
+        uid = resolved[1]
     path = managed_secret_path(scope, name)
-    if path.exists() and path.read_bytes() == result.stdout:
+    if path.exists() and path.read_bytes() == secret:
         stat = path.stat()
         if stat.st_uid == uid and stat.st_gid == 0 and stat.st_mode & 0o777 == 0o400:
             return
-    write_private_file(path, result.stdout, owner=uid)
+    write_private_file(path, secret, owner=uid)
 
 
-def manage_secrets(action: str, scope: str = "", name: str = ""):
+def manage_secrets(action: str, scope: str = "", name: str = "", recipient: str = ""):
     if action == "materialize":
+        errors = []
         for encrypted in sorted(MANAGED_SECRET_STORE.glob("*/*.cred")):
-            materialize_managed_secret(encrypted.parent.name, encrypted.stem)
+            try:
+                materialize_managed_secret(encrypted.parent.name, encrypted.stem)
+            except Exception as exc:
+                msg = f"WARNING: skipping secret {encrypted.parent.name}/{encrypted.stem}: {exc}"
+                print(msg, file=sys.stderr)
+                errors.append(msg)
         return
     encrypted = managed_secret_path(scope, name, encrypted=True)
     if action == "status":
         print(f"{scope}/{name}: {'configured' if encrypted.is_file() else 'missing'}")
+        return
+    if action == "delete":
+        runtime_path = managed_secret_path(scope, name, encrypted=False)
+        removed = False
+        for target_p in (encrypted, runtime_path):
+            if target_p.exists() or target_p.is_symlink():
+                target_p.unlink(missing_ok=True)
+                removed = True
+        print(f"{scope}/{name}: {'deleted' if removed else 'missing'}")
+        return
+    if action == "backup":
+        if not re.fullmatch(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]+", recipient):
+            raise ValueError("Provide a native hybrid age recipient (age1pq1...)")
+        if not shutil.which("age"):
+            raise ValueError("Install age with native post-quantum support on the source node")
+        secret = decrypt_managed_secret(encrypted, name)
+        subprocess.run(["age", "--encrypt", "--armor", "--recipient", recipient],
+                       input=secret, check=True)
         return
     if scope != "gateway":
         if not load_app_config(scope):
@@ -921,7 +1276,7 @@ def manage_secrets(action: str, scope: str = "", name: str = ""):
         ["systemd-creds", "--with-key=host", f"--name={name}", "encrypt", "-", "-"],
         input=secret, stdout=subprocess.PIPE, check=True,
     )
-    write_private_file(encrypted, result.stdout)
+    write_private_file(encrypted, result.stdout, overwrite=action != "restore")
     materialize_managed_secret(scope, name)
     print(f"{scope}/{name}: stored")
 
@@ -929,7 +1284,7 @@ def manage_secrets(action: str, scope: str = "", name: str = ""):
 def install_managed_secret_unit():
     unit = """[Unit]
 Description=Materialize Bover credentials in memory
-Before=docker.service
+Before=docker.service podman.service podman.socket bover-gateway.service
 
 [Service]
 Type=oneshot
@@ -938,11 +1293,11 @@ UMask=0077
 ExecStart=/usr/local/bin/bover secret materialize
 
 [Install]
-WantedBy=docker.service
+WantedBy=multi-user.target docker.service podman.socket
 """
     Path("/etc/systemd/system/bover-secrets.service").write_text(unit)
-    run_cmd("systemctl daemon-reload")
-    run_cmd("systemctl enable bover-secrets.service")
+    run_cmd(["systemctl", "daemon-reload"])
+    run_cmd(["systemctl", "enable", "bover-secrets.service"])
 
 
 def caddy_wildcard_config(tls, domain):
@@ -979,12 +1334,68 @@ def cloudflare_dns_request(token, method, path, *, parameters=None, payload=None
         client.close()
 
 
+def verify_gateway_secret_scope(app_name: str, secret_name: str) -> None:
+    """
+    Verify that app_name is authorized to reference gateway DNS secret_name.
+    Uses root-owned /var/lib/bover/credentials/gateway/.acl.json when present;
+    on legacy nodes without an ACL file, enforces app-prefix isolation against sibling apps.
+    """
+    validate_app_name(app_name)
+    if not isinstance(secret_name, str) or not SECRET_NAME.fullmatch(secret_name):
+        raise ValueError("Invalid gateway secret name")
+    acl_path = MANAGED_SECRET_STORE / "gateway" / ".acl.json"
+    if acl_path.is_file() and not acl_path.is_symlink():
+        try:
+            acl = json.loads(acl_path.read_text())
+            if isinstance(acl, dict) and secret_name in acl:
+                allowed = acl[secret_name]
+                if isinstance(allowed, list) and app_name not in allowed:
+                    raise ValueError(
+                        f"Gateway secret '{secret_name}' is not authorized for application '{app_name}'"
+                    )
+                return
+        except ValueError:
+            raise
+        except Exception:
+            pass
+    # Legacy fallback (no ACL entry yet): prevent appA from selecting another existing appB's '<appB>-*' secret
+    if APPS_DIR.exists():
+        for sibling in APPS_DIR.iterdir():
+            if not sibling.is_dir() or sibling.name == app_name or sibling.name in RESERVED_APP_NAMES:
+                continue
+            sib_lower = sibling.name.lower()
+            if secret_name == sib_lower or secret_name.startswith(f"{sib_lower}-"):
+                raise ValueError(
+                    f"Gateway secret '{secret_name}' appears scoped to sibling app '{sibling.name}', not '{app_name}'"
+                )
+
+
+def _bind_gateway_secret_acl(secret_name: str, app_name: str) -> None:
+    """Record explicit root-owned secret->app authorization in /var/lib/bover/credentials/gateway/.acl.json."""
+    validate_app_name(app_name)
+    acl_path = MANAGED_SECRET_STORE / "gateway" / ".acl.json"
+    acl: Dict[str, List[str]] = {}
+    if acl_path.is_file() and not acl_path.is_symlink():
+        try:
+            loaded = json.loads(acl_path.read_text())
+            if isinstance(loaded, dict):
+                acl = loaded
+        except Exception:
+            pass
+    allowed = list(acl.get(secret_name, []))
+    if app_name not in allowed:
+        allowed.append(app_name)
+    acl[secret_name] = allowed
+    write_private_file(acl_path, (json.dumps(acl, indent=2) + "\n").encode("utf-8"), owner=0, mode=0o600)
+
+
 def apply_wildcard_dns(name):
     config = load_app_config(name)
     if not config:
         raise ValueError("Application is not configured in Bover")
     domain = config["domain"]
     secret = caddy_wildcard_config(dict(config.get("wildcard_tls") or {}, wildcard=True), domain)
+    verify_gateway_secret_scope(name, secret)
     credential = managed_secret_path("gateway", secret)
     if not credential.is_file():
         raise ValueError("Import the application's managed gateway DNS credential first")
@@ -1015,17 +1426,19 @@ def apply_wildcard_dns(name):
 def install_caddy_dns_gateway(*, prepare_only=False):
     runtime = MANAGED_SECRET_RUNTIME / "gateway"
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-    build = GATEWAY_DIR / "managed-dns"
-    build.mkdir(exist_ok=True)
-    (build / "Dockerfile").write_text("""FROM caddy:2.11.7-builder-alpine AS builder
+    # Build inside an exclusive root-owned temporary context (never inside bover-writable GATEWAY_DIR)
+    with tempfile.TemporaryDirectory(prefix="bover-caddy-dns-") as tmp_build:
+        build = Path(tmp_build)
+        os.chmod(build, 0o700)
+        (build / "Dockerfile").write_text("""FROM caddy:2.11.7-builder-alpine AS builder
 RUN xcaddy build v2.11.7 --with github.com/caddy-dns/cloudflare@v0.2.4
 FROM caddy:2.11.7-alpine
 COPY --from=builder /usr/bin/caddy /usr/local/bin/caddy-real
 COPY dns-entrypoint.sh /usr/bin/caddy
 CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
 """)
-    entrypoint = build / "dns-entrypoint.sh"
-    entrypoint.write_text("""#!/bin/sh
+        entrypoint = build / "dns-entrypoint.sh"
+        entrypoint.write_text("""#!/bin/sh
 set -eu
 for credential in /run/bover-dns/*; do
     [ -f "$credential" ] || continue
@@ -1036,9 +1449,9 @@ for credential in /run/bover-dns/*; do
 done
 exec /usr/local/bin/caddy-real "$@"
 """)
-    entrypoint.chmod(0o755)
-    run_cmd(f"docker build --tag {CADDY_DNS_IMAGE} {shlex.quote(str(build))}")
-    modules = run_cmd(f"docker run --rm --entrypoint caddy {CADDY_DNS_IMAGE} list-modules", capture=True)
+        entrypoint.chmod(0o755)
+        run_cmd(["docker", "build", "--tag", CADDY_DNS_IMAGE, str(build)])
+    modules = run_cmd(["docker", "run", "--rm", "--entrypoint", "caddy", CADDY_DNS_IMAGE, "list-modules"], capture=True)
     if "dns.providers.cloudflare" not in modules.splitlines():
         raise ValueError("Caddy DNS provider module did not build")
     if prepare_only:
@@ -1052,30 +1465,35 @@ exec /usr/local/bin/caddy-real "$@"
 
 def activate_caddy_dns_gateway(runtime):
     previous_ips = caddy_proxy_ips()
+    compose_base = GATEWAY_DIR / "docker-compose.yml"
     override = GATEWAY_DIR / "docker-compose.override.yml"
+    for gf in (compose_base, override):
+        if gf.is_symlink():
+            raise ValueError(f"Refusing to execute docker compose with symlinked gateway file: {gf}")
     previous = override.read_text() if override.exists() else None
     if previous is not None and not previous.startswith("# Managed by Bover: DNS gateway\n"):
         raise ValueError("A gateway override is already in use")
-    override.write_text(f"""# Managed by Bover: DNS gateway
+    override_text = f"""# Managed by Bover: DNS gateway
 services:
   caddy:
     image: {CADDY_DNS_IMAGE}
     volumes:
       - {runtime}:/run/bover-dns:ro
-""")
+"""
+    _atomic_write_text(override, override_text, mode=0o644)
     try:
-        run_cmd("docker compose up -d --force-recreate caddy", cwd=GATEWAY_DIR)
+        run_cmd(["docker", "compose", "up", "-d", "--force-recreate", "caddy"], cwd=GATEWAY_DIR)
         if caddy_proxy_ips() != previous_ips:
             raise RuntimeError("Caddy gateway address changed; rolling back")
-        run_cmd(f"docker exec {CADDY_CONTAINER} caddy validate --config /etc/caddy/Caddyfile")
+        run_cmd(["docker", "exec", CADDY_CONTAINER, "caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
         if not probe_caddy_health().get("responding"):
             raise RuntimeError("Caddy gateway did not become healthy")
     except Exception:
         if previous is None:
             override.unlink(missing_ok=True)
         else:
-            override.write_text(previous)
-        run_cmd("docker compose up -d caddy", cwd=GATEWAY_DIR)
+            _atomic_write_text(override, previous, mode=0o644)
+        run_cmd(["docker", "compose", "up", "-d", "caddy"], cwd=GATEWAY_DIR)
         raise
 
 
@@ -1120,8 +1538,26 @@ def apply_app_route(name, *, enable_wildcard=False):
                 config_path.write_bytes(original_config)
             raise
     print(f"Caddy route updated: {name}")
+def _validate_caddy_domain(domain: str) -> str:
+    """Strictly validate a Caddy site/redirect hostname to prevent Caddyfile directive or placeholder injection."""
+    dom = str(domain or "").strip()
+    if (
+        not dom
+        or any(ch in dom for ch in ("\n", "\r", "\x00", " ", "\t", "{", "}", ";", '"', "'", "`", "$", "/", "\\", ","))
+        or not re.fullmatch(r"(?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}|localhost", dom)
+    ):
+        raise ValueError(f"Invalid or unsafe Caddy domain: {domain!r}")
+    return dom
+
+
 def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_log_skip_paths=None, cloudflare_proxy_cidrs=None, preserve_upstream_security_headers=False, wildcard_tls=None):
     """Generate production-hardened Caddyfile snippet routing domain to container target."""
+    validate_app_name(name)
+    domain = _validate_caddy_domain(domain)
+    port = validate_port(port)
+    if not isinstance(target_host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", target_host):
+        raise ValueError(f"Invalid Caddy upstream target host: {target_host!r}")
+
     redir_blocks = ""
     if redirects:
         if isinstance(redirects, str):
@@ -1132,8 +1568,9 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
             redirect_list = []
 
         for r_dom in redirect_list:
+            safe_r_dom = _validate_caddy_domain(r_dom)
             redir_blocks += f"""# Canonical redirection to primary domain
-{r_dom} {{
+{safe_r_dom} {{
     redir https://{domain}{{uri}} permanent
 }}
 
@@ -1169,6 +1606,8 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
     }}
     handle {{
         reverse_proxy {target_host}:{port} {{
+            header_up -CF-Connecting-IP
+            header_up X-Forwarded-For {{remote_host}}
             header_up X-Real-IP {{remote_host}}
             header_down -Server
             header_down -X-Powered-By
@@ -1178,6 +1617,8 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
 """
     else:
         proxy = f"""    reverse_proxy {target_host}:{port} {{
+        header_up -CF-Connecting-IP
+        header_up X-Forwarded-For {{remote_host}}
         header_up X-Real-IP {{remote_host}}
         header_down -Server
         header_down -X-Powered-By
@@ -1190,6 +1631,7 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
     tls_config = "    import tls-security\n"
     credential = caddy_wildcard_config(wildcard_tls, domain)
     if credential:
+        verify_gateway_secret_scope(name, credential)
         address = f"{domain}, *.{domain}"
         variable = credential.upper().replace("-", "_")
         tls_config = f"""    tls {{
@@ -1214,9 +1656,31 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
 """
 
 
-def caddy_proxy_ips() -> str:
-    """Resolve the exact Caddy peer addresses on the app gateway network."""
-    network = docker_api_get(f"/networks/{DOCKER_NETWORK}") or {}
+def get_app_network_name(app_name: str) -> str:
+    """Return dedicated per-app Docker/Podman bridge network name to prevent cross-app lateral traffic."""
+    validate_app_name(app_name)
+    return f"bover-net-{app_name}"
+
+
+def ensure_app_network(app_name: str) -> str:
+    """Create dedicated isolated bridge network for app_name and attach caddy-gateway to it (zero downtime)."""
+    net_name = get_app_network_name(app_name)
+    try:
+        existing = run_cmd(["docker", "network", "ls", "--format", "{{.Name}}"], capture=True, check=False).split()
+        if net_name not in existing:
+            run_cmd(["docker", "network", "create", net_name], check=False)
+        run_cmd(["docker", "network", "connect", net_name, CADDY_CONTAINER], check=False)
+    except Exception:
+        return DOCKER_NETWORK
+    return net_name
+
+
+def caddy_proxy_ips(network_name: Optional[str] = None) -> str:
+    """Resolve the exact Caddy peer addresses on the target gateway or per-app network."""
+    target_net = network_name or DOCKER_NETWORK
+    network = docker_api_get(f"/networks/{target_net}") or {}
+    if not network and target_net != DOCKER_NETWORK:
+        network = docker_api_get(f"/networks/{DOCKER_NETWORK}") or {}
     caddy = next(
         (node for node in (network.get("Containers") or {}).values() if node.get("Name") == CADDY_CONTAINER),
         {},
@@ -1228,7 +1692,7 @@ def caddy_proxy_ips() -> str:
         except ValueError:
             continue
     if not addresses:
-        raise RuntimeError("Caddy has no address on the gateway network")
+        raise RuntimeError(f"Caddy has no address on network '{target_net}'")
     return ",".join(addresses)
 
 
@@ -1244,23 +1708,29 @@ def resolve_secret_mounts(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
 
 def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
     """
-    Resolve host-to-container volume mappings for an application.
+    Resolve and validate host-to-container volume mappings for an application.
     Supports:
     1. Custom 'volumes' list: ["/mnt/storage/app/data:/data", ...]
     2. Custom 'data_dir' path: "/mnt/storage/app/data" (mounted to /data)
     3. Default convention: {app_dir}/data (mounted to /data if directory exists)
     """
     if "volumes" in cfg and isinstance(cfg["volumes"], list) and cfg["volumes"]:
-        return [str(v).strip() for v in cfg["volumes"] if str(v).strip()]
+        validated = []
+        for raw_v in cfg["volumes"]:
+            s = str(raw_v).strip()
+            if s:
+                validated.append(validate_volume_spec(s, app_dir))
+        return validated
 
     custom_data = cfg.get("data_dir")
     if custom_data:
-        p = Path(custom_data).expanduser()
+        p = Path(str(custom_data)).expanduser()
+        spec = validate_volume_spec(f"{p.resolve()}:/data", app_dir)
         p.mkdir(parents=True, exist_ok=True)
-        return [f"{p.resolve()}:/data"]
+        return [spec]
 
     default_data = app_dir / "data"
-    if default_data.exists():
+    if default_data.exists() and not default_data.is_symlink():
         return [f"{default_data.resolve()}:/data"]
 
     return []
@@ -1271,7 +1741,7 @@ def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
 # ==============================================================================
 
 def load_app_config(name: str) -> Optional[Dict[str, Any]]:
-    """Load app.json or service.json from app directory with validation."""
+    """Load app.json or service.json from app directory with strict identity binding."""
     try:
         validate_app_name(name)
     except ValueError:
@@ -1285,6 +1755,16 @@ def load_app_config(name: str) -> Optional[Dict[str, Any]]:
             try:
                 with open(cfg, "r") as f:
                     data = json.load(f)
+                if not isinstance(data, dict):
+                    return None
+                declared = (data.get("name") or "").strip()
+                if declared and declared != name:
+                    print(
+                        f"[Security] Manifest identity mismatch in {cfg}: declared name '{declared}' != directory '{name}'. Ignoring.",
+                        file=sys.stderr,
+                    )
+                    return None
+                data["name"] = name
                 data["_config_path"] = cfg
                 data["_app_dir"] = app_dir
                 return data
@@ -1301,55 +1781,90 @@ def save_app_config(name: str, data: Dict[str, Any]) -> Path:
     app_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = data.get("_config_path") if isinstance(data.get("_config_path"), Path) else (app_dir / "app.json")
     clean_data = {k: v for k, v in data.items() if not str(k).startswith("_")}
-    tmp_path = cfg_path.with_suffix(".json.tmp")
-    with open(tmp_path, "w") as f:
-        json.dump(clean_data, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        os.chmod(tmp_path, 0o660)
-    except Exception:
-        pass
-    tmp_path.replace(cfg_path)
+    clean_data["name"] = name
+    _atomic_write_text(cfg_path, json.dumps(clean_data, indent=2), mode=0o640)
     return cfg_path
 
 
 def get_all_app_configs():
-    """Retrieve all app configurations found in /opt/apps."""
+    """Retrieve all valid, directory-bound app configurations found in /opt/apps."""
     configs = []
     if not APPS_DIR.exists():
         return configs
-    for app_dir in APPS_DIR.iterdir():
-        if app_dir.is_dir() and app_dir.name != "gateway":
-            for filename in CONFIG_FILENAMES:
-                cfg = app_dir / filename
-                if cfg.exists():
-                    configs.append(cfg)
+    for app_dir in sorted(APPS_DIR.iterdir()):
+        if not app_dir.is_dir() or app_dir.is_symlink():
+            continue
+        try:
+            validate_app_name(app_dir.name)
+        except ValueError:
+            continue
+        for filename in CONFIG_FILENAMES:
+            cfg = app_dir / filename
+            if cfg.exists() and not cfg.is_symlink():
+                try:
+                    data = json.loads(cfg.read_text())
+                    declared = (data.get("name") or "").strip() if isinstance(data, dict) else ""
+                    if declared and declared != app_dir.name:
+                        print(
+                            f"[Security] Skipping {cfg}: manifest name '{declared}' does not match directory '{app_dir.name}'.",
+                            file=sys.stderr,
+                        )
+                        break
+                except Exception:
                     break
+                configs.append(cfg)
+                break
     return configs
+
+
+def iter_valid_app_configs() -> List[Tuple[str, Path, Dict[str, Any]]]:
+    """Return validated (dir_name, cfg_path, data) tuples strictly bound to each app's directory name."""
+    results = []
+    for cfg_path in get_all_app_configs():
+        dir_name = cfg_path.parent.name
+        try:
+            data = json.loads(cfg_path.read_text())
+            if not isinstance(data, dict):
+                continue
+            declared = (data.get("name") or "").strip()
+            if declared and declared != dir_name:
+                continue
+            data["name"] = dir_name
+            results.append((dir_name, cfg_path, data))
+        except Exception:
+            continue
+    return results
 
 
 def load_app_state(name):
     """Load deployment state from .bover-state.json (with fallback to legacy .lamo-state.json)."""
+    validate_app_name(name)
     canonical_state = APPS_DIR / name / ".bover-state.json"
     legacy_state = APPS_DIR / name / ".lamo-state.json"
     target_file = canonical_state if canonical_state.exists() else legacy_state
-    if target_file.exists():
+    if target_file.exists() and not target_file.is_symlink():
         try:
             with open(target_file, "r") as f:
-                return json.load(f)
+                state = json.load(f)
+            if isinstance(state, dict):
+                slot = state.get("active_slot")
+                if slot is not None and slot not in VALID_SLOTS:
+                    state["active_slot"] = None
+                if state.get("container"):
+                    state["container"] = validate_container_name_for_app(
+                        name, state.get("container"), fallback_slot=state.get("active_slot") or "blue"
+                    )
+                return state
         except Exception:
             pass
     return {"active_slot": None, "container": None, "commit": None, "deployed_at": None}
 
 
 def save_app_state(name, state):
-    """Save deployment state to .bover-state.json and clean up legacy state files."""
+    """Atomically save deployment state to .bover-state.json and clean up legacy state files."""
+    validate_app_name(name)
     canonical_state = APPS_DIR / name / ".bover-state.json"
-    tmp_state = APPS_DIR / name / ".bover-state.json.tmp"
-    with open(tmp_state, "w") as f:
-        json.dump(state, f, indent=2)
-    tmp_state.replace(canonical_state)
+    _atomic_write_text(canonical_state, json.dumps(state, indent=2), mode=0o640)
 
     legacy_state = APPS_DIR / name / ".lamo-state.json"
     if legacy_state.exists():
@@ -1361,13 +1876,14 @@ def save_app_state(name, state):
 
 def load_deploy_journal(name: str) -> Optional[Dict[str, Any]]:
     """Load crash-recovery deployment journal if an operation was interrupted."""
+    validate_app_name(name)
     journal_file = APPS_DIR / name / ".bover-deploy-journal.json"
-    if journal_file.exists():
+    if journal_file.exists() and not journal_file.is_symlink():
         try:
             with open(journal_file, "r") as f:
                 data = json.load(f)
-                if isinstance(data, dict) and data.get("phase"):
-                    return data
+            if isinstance(data, dict) and data.get("phase"):
+                return data
         except Exception:
             pass
     return None
@@ -1375,23 +1891,20 @@ def load_deploy_journal(name: str) -> Optional[Dict[str, Any]]:
 
 def save_deploy_journal(name: str, journal: Dict[str, Any]):
     """Atomically persist the current deployment checkpoint phase to disk."""
+    validate_app_name(name)
     app_dir = APPS_DIR / name
     app_dir.mkdir(parents=True, exist_ok=True)
     journal_file = app_dir / ".bover-deploy-journal.json"
-    tmp_file = app_dir / ".bover-deploy-journal.json.tmp"
     journal["updated_at"] = int(time.time())
-    with open(tmp_file, "w") as f:
-        json.dump(journal, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp_file.replace(journal_file)
+    _atomic_write_text(journal_file, json.dumps(journal, indent=2), mode=0o640)
 
 
 def clear_deploy_journal(name: str):
     """Remove deployment journal once deployment finishes or permanently aborts."""
+    validate_app_name(name)
     for fname in (".bover-deploy-journal.json", ".bover-deploy-journal.json.tmp"):
         p = APPS_DIR / name / fname
-        if p.exists():
+        if p.exists() or p.is_symlink():
             try:
                 p.unlink()
             except Exception:
@@ -1400,11 +1913,12 @@ def clear_deploy_journal(name: str):
 
 def is_deploy_locked(name: str) -> bool:
     """Return True if another live process currently holds the deployment lock for this app."""
+    validate_app_name(name)
     lock_file = APPS_DIR / name / ".bover-deploy.lock"
     if not lock_file.exists():
         return False
     try:
-        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o640)
+        fd = _open_lock_nofollow(lock_file, 0o640)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1512,32 +2026,49 @@ def _repair_git_permissions(app_dir):
     return subprocess.run(command).returncode == 0
 
 
+def _safe_git_argv(*args) -> List[str]:
+    """Build hardened git argv list disabling repo-controlled fsmonitor/hooks/sshCommand execution."""
+    return [
+        "git",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "protocol.ext.allow=never",
+        *args,
+    ]
+
+
 def git_sync(app_dir, repo=None, branch="master", revision=None):
-    """Fetch and pull latest changes from Git repository."""
+    """Fetch and pull latest changes from Git repository safely without shell expansion or repo hook execution."""
     app_name = app_dir.name
+    branch = validate_git_branch(branch)
+    if repo:
+        repo = validate_repo_url(repo)
+    if revision is not None and not re.fullmatch(r"[a-fA-F0-9]{7,64}", str(revision)):
+        raise ValueError(f"Invalid Git revision: {revision!r}")
+
     alias_host = f"github.com-{app_name}"
     if repo and "github.com:" in repo:
         repo = repo.replace("github.com:", f"{alias_host}:")
 
     git_dir = app_dir / ".git"
     _cleanup_stale_git_locks(git_dir)
-    branch_arg = shlex.quote(branch)
-    checkout_revision = f"LC_ALL=C git checkout --detach {shlex.quote(revision)}" if revision else None
+    git_env = {**os.environ, "LC_ALL": "C"}
+    checkout_revision_argv = _safe_git_argv("checkout", "--detach", str(revision)) if revision else None
 
     new_checkout = not git_dir.exists()
     empty_checkout = False
     if not new_checkout and repo:
         # A previous initialization can have failed before fetching any objects.
-        refs = run_cmd("git for-each-ref --count=1", capture=True, cwd=app_dir)
+        refs = run_cmd(_safe_git_argv("for-each-ref", "--count=1"), capture=True, cwd=app_dir, env=git_env)
         if not refs:
-            objects = run_cmd("git count-objects -v", capture=True, cwd=app_dir)
+            objects = run_cmd(_safe_git_argv("count-objects", "-v"), capture=True, cwd=app_dir, env=git_env)
             counts = dict(line.split(": ", 1) for line in objects.splitlines() if ": " in line)
             empty_checkout = all(counts.get(key) == "0" for key in ("count", "in-pack", "packs")) and "alternate" not in counts
 
     if repo and (new_checkout or empty_checkout):
         print(f"==> Initializing and fetching repository '{repo}' ({branch})...")
         remote_ref = f"refs/heads/{branch}"
-        refs = run_cmd(shlex.join(["git", "ls-remote", "--refs", "--exit-code", repo, remote_ref]), capture=True, cwd=app_dir)
+        refs = run_cmd(_safe_git_argv("ls-remote", "--refs", "--exit-code", "--", repo, remote_ref), capture=True, cwd=app_dir, env=git_env)
         object_id = refs.split()[0]
         if re.fullmatch(r"[a-f0-9]{64}", object_id):
             object_format = "sha256"
@@ -1546,34 +2077,34 @@ def git_sync(app_dir, repo=None, branch="master", revision=None):
         else:
             raise ValueError("Unsupported Git object format in remote branch")
         if new_checkout:
-            run_cmd(f"git init --shared=group --object-format={object_format}", cwd=app_dir)
-            run_cmd(f"git remote add origin {shlex.quote(repo)}", cwd=app_dir)
+            run_cmd(_safe_git_argv("init", "--shared=group", f"--object-format={object_format}"), cwd=app_dir, env=git_env)
+            run_cmd(_safe_git_argv("remote", "add", "origin", "--", repo), cwd=app_dir, env=git_env)
         else:
-            origin = run_cmd("git remote get-url origin", capture=True, cwd=app_dir)
+            origin = run_cmd(_safe_git_argv("remote", "get-url", "origin"), capture=True, cwd=app_dir, env=git_env)
             if origin != repo:
                 raise ValueError("The empty managed checkout has a different origin")
-            current_format = run_cmd("git rev-parse --show-object-format", capture=True, cwd=app_dir)
+            current_format = run_cmd(_safe_git_argv("rev-parse", "--show-object-format"), capture=True, cwd=app_dir, env=git_env)
             if current_format != object_format:
-                run_cmd("git config --local core.repositoryformatversion 1", cwd=app_dir)
-                run_cmd(f"git config --local extensions.objectformat {object_format}", cwd=app_dir)
-        run_cmd(f"git fetch origin {branch_arg}", cwd=app_dir)
-        run_cmd(checkout_revision or f"git checkout -B {branch_arg} {shlex.quote(f'origin/{branch}')}", cwd=app_dir)
+                run_cmd(_safe_git_argv("config", "--local", "core.repositoryformatversion", "1"), cwd=app_dir, env=git_env)
+                run_cmd(_safe_git_argv("config", "--local", "extensions.objectformat", object_format), cwd=app_dir, env=git_env)
+        run_cmd(_safe_git_argv("fetch", "origin", "--", branch), cwd=app_dir, env=git_env)
+        run_cmd(checkout_revision_argv or _safe_git_argv("checkout", "-B", branch, f"origin/{branch}"), cwd=app_dir, env=git_env)
     elif git_dir.exists():
         print(f"==> Pulling latest changes from branch '{branch}'...")
 
         def update_checkout():
-            run_cmd("LC_ALL=C git config --local core.sharedRepository group", capture=True, cwd=app_dir)
-            run_cmd("LC_ALL=C git fetch origin", capture=True, cwd=app_dir)
-            if checkout_revision:
-                run_cmd(checkout_revision, capture=True, cwd=app_dir)
+            run_cmd(_safe_git_argv("config", "--local", "core.sharedRepository", "group"), capture=True, cwd=app_dir, env=git_env)
+            run_cmd(_safe_git_argv("fetch", "origin"), capture=True, cwd=app_dir, env=git_env)
+            if checkout_revision_argv:
+                run_cmd(checkout_revision_argv, capture=True, cwd=app_dir, env=git_env)
                 return
-            run_cmd(f"LC_ALL=C git checkout {branch_arg}", capture=True, cwd=app_dir)
+            run_cmd(_safe_git_argv("checkout", branch), capture=True, cwd=app_dir, env=git_env)
             try:
-                run_cmd(f"LC_ALL=C git pull origin {branch_arg}", capture=True, cwd=app_dir)
+                run_cmd(_safe_git_argv("pull", "origin", branch), capture=True, cwd=app_dir, env=git_env)
             except subprocess.CalledProcessError as exc:
                 if _git_permission_error(exc) or exc.returncode in (130, 137, 143, -2, -9, -15):
                     raise
-                run_cmd(f"git reset --hard {shlex.quote(f'origin/{branch}')}", cwd=app_dir)
+                run_cmd(_safe_git_argv("reset", "--hard", f"origin/{branch}"), cwd=app_dir, env=git_env)
 
         try:
             update_checkout()
@@ -1585,49 +2116,156 @@ def git_sync(app_dir, repo=None, branch="master", revision=None):
     commit = "unknown"
     msg = ""
     if git_dir.exists():
-        commit = run_cmd("git rev-parse --short HEAD", capture=True, cwd=app_dir)
-        msg = run_cmd("git log -1 --pretty=%B", capture=True, cwd=app_dir).split("\n")[0]
+        commit = run_cmd(_safe_git_argv("rev-parse", "--short", "HEAD"), capture=True, cwd=app_dir, env=git_env)
+        msg = run_cmd(_safe_git_argv("log", "-1", "--pretty=%B"), capture=True, cwd=app_dir, env=git_env).split("\n")[0]
         print(f"==> Current commit: {commit} - {msg}")
     return commit, msg
 
 
+_FORBIDDEN_COMPOSE_CAPS = frozenset({
+    "ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_PTRACE", "NET_ADMIN", "DAC_OVERRIDE", "DAC_READ_SEARCH",
+})
+
+
+def _parse_compose_services_fallback(compose_file: Path) -> Dict[str, Dict[str, Any]]:
+    """Lightweight line-based fallback parser for docker-compose.yml when docker compose CLI is unavailable."""
+    services: Dict[str, Dict[str, Any]] = {}
+    in_services = False
+    cur_svc: Optional[str] = None
+    in_list_key: Optional[str] = None
+    for raw_line in compose_file.read_text().splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0:
+            in_services = stripped == "services:"
+            cur_svc = None
+            in_list_key = None
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            sname = stripped[:-1].strip()
+            if sname not in ("volumes", "networks"):
+                cur_svc = sname
+                services[cur_svc] = {}
+                in_list_key = None
+            continue
+        if cur_svc is None:
+            continue
+        if indent == 4 and ":" in stripped and not stripped.startswith("-"):
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if not v:
+                services[cur_svc][k] = []
+                in_list_key = k
+            else:
+                in_list_key = None
+                if v.lower() == "true":
+                    services[cur_svc][k] = True
+                elif v.lower() == "false":
+                    services[cur_svc][k] = False
+                else:
+                    services[cur_svc][k] = v
+        elif indent >= 6 and stripped.startswith("-") and in_list_key:
+            item = stripped[1:].strip().strip('"').strip("'")
+            if isinstance(services[cur_svc].get(in_list_key), list):
+                services[cur_svc][in_list_key].append(item)
+    return services
+
+
+def validate_and_enumerate_compose_services(compose_file: Path, app_dir: Path, cfg: Dict[str, Any]) -> List[str]:
+    """
+    Validate all services in a repository docker-compose.yml before launching.
+    Blocks container-escape primitives (privileged, host namespaces, dangerous caps, devices,
+    forbidden host bind mounts) while preserving legitimate multi-service apps (e.g. app + redis/db).
+    Returns ordered list of validated service names.
+    """
+    services: Dict[str, Any] = {}
+    try:
+        out = run_cmd(["docker", "compose", "-f", str(compose_file), "config", "--format", "json"], capture=True)
+        parsed = json.loads(out) if out else {}
+        if isinstance(parsed.get("services"), dict) and parsed["services"]:
+            services = parsed["services"]
+    except Exception:
+        services = {}
+    if not services:
+        services = _parse_compose_services_fallback(compose_file)
+    if not services:
+        return ["app"]
+
+    allowed_extra = set(str(p).strip() for p in (cfg.get("allowed_host_mounts") or []) if str(p).strip())
+    svc_names: List[str] = []
+    for svc_name, svc_def in services.items():
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", str(svc_name)):
+            raise ValueError(f"Unsafe Compose service name: {svc_name!r}")
+        svc_names.append(str(svc_name))
+        if not isinstance(svc_def, dict):
+            continue
+        if svc_def.get("privileged") is True or str(svc_def.get("privileged", "")).lower() == "true":
+            raise ValueError(f"Compose service '{svc_name}' requests forbidden 'privileged: true'.")
+        for ns_key in ("network_mode", "pid", "ipc", "uts", "userns_mode"):
+            ns_val = str(svc_def.get(ns_key) or "").strip().lower()
+            if ns_val == "host" or ns_val.startswith("container:"):
+                raise ValueError(f"Compose service '{svc_name}' requests forbidden {ns_key}='{ns_val}'.")
+        if svc_def.get("devices"):
+            raise ValueError(f"Compose service '{svc_name}' requests forbidden host device passthrough.")
+        caps = svc_def.get("cap_add") or []
+        if isinstance(caps, list):
+            for cap in caps:
+                cap_norm = str(cap).strip().upper().removeprefix("CAP_")
+                if cap_norm in _FORBIDDEN_COMPOSE_CAPS:
+                    raise ValueError(f"Compose service '{svc_name}' requests forbidden capability '{cap}'.")
+        vols = svc_def.get("volumes") or []
+        if isinstance(vols, list):
+            for vol in vols:
+                if isinstance(vol, dict):
+                    vtype = str(vol.get("type", "bind")).lower()
+                    if vtype != "bind":
+                        continue
+                    src = str(vol.get("source") or "").strip()
+                    dst = str(vol.get("target") or "").strip()
+                    if src and src not in allowed_extra:
+                        validate_volume_spec(f"{src}:{dst or '/data'}", app_dir)
+                elif isinstance(vol, str) and ":" in vol:
+                    src = vol.split(":", 1)[0].strip()
+                    if src not in allowed_extra:
+                        validate_volume_spec(vol, app_dir)
+    return svc_names
 def find_main_compose_service(compose_file):
     """Detect the primary service name inside a docker-compose.yml file."""
     try:
-        out = run_cmd(f"docker compose -f {compose_file} config --format json", capture=True)
+        out = run_cmd(["docker", "compose", "-f", str(compose_file), "config", "--format", "json"], capture=True)
         data = json.loads(out)
         if "services" in data and isinstance(data["services"], dict):
             return list(data["services"].keys())[0]
     except Exception:
         pass
 
-    # Simple fallback parser
-    in_services = False
-    with open(compose_file, "r") as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped.startswith("services:"):
-                in_services = True
-                continue
-            if in_services:
-                if line.startswith("  ") and not line.startswith("    ") and stripped.endswith(":"):
-                    sname = stripped[:-1].strip()
-                    if sname not in ["volumes", "networks"]:
-                        return sname
+    services = _parse_compose_services_fallback(Path(compose_file))
+    if services:
+        return next(iter(services.keys()))
     return "app"
 
 
 def run_healthcheck(container_name, port, path, timeout=30):
-    """Poll healthcheck endpoint until 200 OK or timeout reached."""
-    health_url = f"http://{container_name}:{port}{path}"
+    """Poll healthcheck endpoint until 200 OK or timeout reached (shell=False)."""
+    safe_port = validate_port(port)
+    safe_path = validate_health_path(path)
+    health_url = f"http://{container_name}:{safe_port}{safe_path}"
     print(f"==> Waiting for container to become healthy at {health_url} (timeout {timeout}s)...")
 
     start_time = time.time()
     attempt = 1
     while time.time() - start_time < timeout:
-        # Check via caddy-gateway container using wget (built-in BusyBox)
-        check_cmd = f"docker exec {CADDY_CONTAINER} wget -q -O - -T 2 {health_url} >/dev/null 2>&1"
-        res = subprocess.run(check_cmd, shell=True)
+        # Check via caddy-gateway container using wget (built-in BusyBox), without shell expansion
+        res = subprocess.run(
+            ["docker", "exec", CADDY_CONTAINER, "wget", "-q", "-O", "/dev/null", "-T", "2", "--", health_url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         if res.returncode == 0:
             elapsed = time.time() - start_time
             print(f"==> [HEALTHY] Healthcheck passed in {elapsed:.1f}s (attempt {attempt}).")
@@ -1722,10 +2360,12 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
     if not domain or not port:
         print("ERROR: app.json must define both 'domain' and 'port'.")
         sys.exit(1)
+    port = validate_port(port)
+    health_path = validate_health_path(health_path)
 
-    # Acquire per-app exclusive lock so concurrent deploys or boot recovery never collide
+    # Acquire per-app exclusive lock with O_NOFOLLOW so symlinks cannot hijack locks
     lock_file = app_dir / ".bover-deploy.lock"
-    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o640)
+    lock_fd = _open_lock_nofollow(lock_file, 0o640)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (BlockingIOError, IOError):
@@ -1763,9 +2403,16 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
             no_pull = bool(journal.get("no_pull", no_pull))
             triggered_by = journal.get("triggered_by") or triggered_by
             current_slot = journal.get("current_slot", state.get("active_slot"))
-            target_slot = journal.get("target_slot") or ("green" if current_slot == "blue" else "blue")
-            target_container = journal.get("target_container") or f"{name}-{target_slot}"
-            old_container = journal.get("old_container") or (f"{name}-{current_slot}" if current_slot else None)
+            if current_slot not in VALID_SLOTS:
+                current_slot = state.get("active_slot") if state.get("active_slot") in VALID_SLOTS else None
+            j_target_slot = journal.get("target_slot")
+            target_slot = j_target_slot if j_target_slot in VALID_SLOTS else ("green" if current_slot == "blue" else "blue")
+            target_container = validate_container_name_for_app(name, journal.get("target_container"), fallback_slot=target_slot)
+            old_container = (
+                validate_container_name_for_app(name, journal.get("old_container"), fallback_slot=current_slot)
+                if current_slot
+                else None
+            )
             commit = journal.get("commit") or "n/a"
             commit_msg = journal.get("commit_msg") or ""
             deploy_id = journal.get("deploy_id")
@@ -1865,7 +2512,8 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("build"):
             try:
-                proxy_ips = caddy_proxy_ips() if cfg.get("trust_caddy_proxy") is True else ""
+                app_net = ensure_app_network(name)
+                proxy_ips = caddy_proxy_ips(app_net) if cfg.get("trust_caddy_proxy") is True else ""
                 # Computational resource limits: defaults to 0.5 CPU and 512m RAM if not specified
                 res_cfg = cfg.get("resources", {}) if isinstance(cfg.get("resources"), dict) else {}
                 raw_cpu = cfg.get("cpu") or cfg.get("cpus") or res_cfg.get("cpu") or 0.5
@@ -1882,12 +2530,24 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                     mem_str = "512m"
                 mem_limit = mem_str
 
-                # Build priority: idle priority (nice -n 19 ionice -c 3) so live web apps always have priority
-                build_prefix = "nice -n 19 ionice -c 3 "
-
-                use_compose = compose_file.exists() and cfg.get("type") != "dockerfile" and cfg.get("builder") != "dockerfile"
+                # Pin deploy mode so an existing Dockerfile app cannot be silently switched to Compose by a repo push
+                explicit_mode = str(cfg.get("deploy_mode") or cfg.get("type") or cfg.get("builder") or "").strip().lower()
+                prior_was_dockerfile = bool(
+                    current_slot
+                    and not (app_dir / f".lamo-override-{current_slot}.yml").exists()
+                    and (app_dir / "Dockerfile").exists()
+                    and explicit_mode not in ("compose", "docker-compose")
+                )
+                use_compose = (
+                    compose_file.exists()
+                    and explicit_mode != "dockerfile"
+                    and not prior_was_dockerfile
+                )
                 if use_compose:
-                    main_svc = cfg.get("service") or find_main_compose_service(compose_file)
+                    all_svcs = validate_and_enumerate_compose_services(compose_file, app_dir, cfg)
+                    main_svc = cfg.get("service") or all_svcs[0]
+                    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", str(main_svc)):
+                        raise ValueError(f"Invalid Compose main service name: {main_svc!r}")
 
                     # Collect environment files: server-wide shared first, then app-specific
                     shared_env = APPS_DIR / "shared" / ".env"
@@ -1913,16 +2573,28 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                         vol_lines = "\n".join(f'      - "{v}"' for v in app_vols)
                         vol_section = f"    volumes:\n{vol_lines}\n"
 
-                    # Create slot-specific docker-compose override:
-                    bover_gid = get_bover_gid()
+                    # Harden secondary sidecar services too (e.g. redis/postgres) without breaking their private compose network
+                    sidecar_sections = ""
+                    for extra_svc in all_svcs:
+                        if extra_svc == main_svc:
+                            continue
+                        sidecar_sections += f"""  {extra_svc}:
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    ports: !reset []
+"""
+
+                    # Create slot-specific docker-compose override (isolated per-app network + all-service hardening;
+                    # no shared 'bover' group_add so containers cannot access sibling apps' files)
                     override_content = f"""# Auto-generated by Lamo for slot {target_slot}
 services:
   {main_svc}:
     container_name: {target_container}
     restart: unless-stopped
+    privileged: false
     user: "{app_uid}:{app_uid}"
-    group_add:
-      - "{bover_gid}"
     stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
@@ -1933,68 +2605,80 @@ services:
     expose:
       - "{port}"
 {env_file_section}{proxy_env}{vol_section}    networks:
-      - gateway
-
+      - default
+      - app_gateway
+{sidecar_sections}
 networks:
-  gateway:
-    name: {DOCKER_NETWORK}
+  app_gateway:
+    name: {app_net}
     external: true
 """
-                    override_file.write_text(override_content)
+                    _atomic_write_text(override_file, override_content, mode=0o640)
 
                     print(f"==> Building and starting container '{target_container}' via Docker Compose...")
-                    compose_cmd = (
-                        f"{build_prefix}docker compose -p {name}-{target_slot} "
-                        f"-f {compose_file.name} -f {override_file.name} up -d --build"
-                    )
-                    run_cmd(compose_cmd, cwd=app_dir)
+                    compose_argv = [
+                        "nice", "-n", "19", "ionice", "-c", "3",
+                        "docker", "compose", "-p", f"{name}-{target_slot}",
+                        "-f", compose_file.name, "-f", override_file.name,
+                        "up", "-d", "--build",
+                    ]
+                    run_cmd(compose_argv, cwd=app_dir)
 
-                    # Tag image with commit SHA and latest/slot for version tracking
+                    # Tag image with commit SHA and latest/slot for version tracking (shell=False)
                     try:
-                        img_id = run_cmd(f"docker inspect --format '{{{{.Image}}}}' {target_container}", capture=True)
+                        img_id = run_cmd(["docker", "inspect", "--format", "{{.Image}}", "--", target_container], capture=True, check=False)
                         if img_id:
-                            if commit and commit not in ("unknown", "n/a"):
-                                run_cmd(f"docker tag {img_id} {name}:{commit} 2>/dev/null || true")
-                            run_cmd(f"docker tag {img_id} {name}:{target_slot} 2>/dev/null || true")
-                            run_cmd(f"docker tag {img_id} {name}:latest 2>/dev/null || true")
+                            if commit and commit not in ("unknown", "n/a") and re.fullmatch(r"[a-fA-F0-9]{7,64}", str(commit)):
+                                run_cmd(["docker", "tag", img_id, f"{name}:{commit}"], check=False)
+                            run_cmd(["docker", "tag", img_id, f"{name}:{target_slot}"], check=False)
+                            run_cmd(["docker", "tag", img_id, f"{name}:latest"], check=False)
                     except Exception:
                         pass
                 elif (app_dir / "Dockerfile").exists():
                     print(f"==> Building Dockerfile for '{target_container}' with background priority (nice)...")
-                    commit_tag = f"-t {name}:{commit}" if (commit and commit not in ("unknown", "n/a")) else ""
-                    run_cmd(f"{build_prefix}docker build -t {name}:{target_slot} -t {name}:latest {commit_tag} .", cwd=app_dir)
+                    build_argv = ["nice", "-n", "19", "ionice", "-c", "3", "docker", "build", "-t", f"{name}:{target_slot}", "-t", f"{name}:latest"]
+                    if commit and commit not in ("unknown", "n/a") and re.fullmatch(r"[a-fA-F0-9]{7,64}", str(commit)):
+                        build_argv.extend(["-t", f"{name}:{commit}"])
+                    build_argv.append(".")
+                    run_cmd(build_argv, cwd=app_dir)
 
                     shared_env = APPS_DIR / "shared" / ".env"
                     app_env = app_dir / ".env"
-                    env_args = ""
+                    docker_run_argv = [
+                        "docker", "run", "-d",
+                        "--name", target_container,
+                        "--network", app_net,
+                        "--user", f"{app_uid}:{app_uid}",
+                        "--security-opt", "no-new-privileges:true",
+                        "--pids-limit", "256",
+                        "--cpus", cpu_limit,
+                        "-m", mem_limit,
+                        "--restart", "unless-stopped",
+                    ]
                     if shared_env.exists():
-                        env_args += f" --env-file {shared_env}"
+                        docker_run_argv.extend(["--env-file", str(shared_env)])
                     if app_env.exists():
                         try:
                             os.chmod(app_env, 0o640)
                         except Exception:
                             pass
-                        env_args += f" --env-file {app_env}"
+                        docker_run_argv.extend(["--env-file", str(app_env)])
                     if proxy_ips:
-                        env_args += f" --env FORWARDED_ALLOW_IPS={shlex.quote(proxy_ips)}"
+                        docker_run_argv.extend(["--env", f"FORWARDED_ALLOW_IPS={proxy_ips}"])
 
                     app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
-                    vol_arg = (" " + " ".join(f"-v {v}" for v in app_vols)) if app_vols else ""
-                    run_cmd(f"docker rm -f {target_container} 2>/dev/null || true")
+                    for vol in app_vols:
+                        docker_run_argv.extend(["-v", vol])
+                    docker_run_argv.append(f"{name}:{target_slot}")
+
+                    run_cmd(["docker", "rm", "-f", target_container], check=False)
                     override_file.unlink(missing_ok=True)
-                    bover_gid = get_bover_gid()
-                    run_cmd(
-                        f"docker run -d --name {target_container} --network {DOCKER_NETWORK} "
-                        f"--user {app_uid}:{app_uid} --group-add {bover_gid} --security-opt no-new-privileges:true --pids-limit 256 "
-                        f"--cpus {cpu_limit} -m {mem_limit} "
-                        f"--restart unless-stopped {env_args} {vol_arg} {name}:{target_slot}",
-                        cwd=app_dir,
-                    )
+                    run_cmd(docker_run_argv, cwd=app_dir)
                 else:
                     raise RuntimeError("Neither docker-compose.yml nor Dockerfile found in app directory")
 
-                # Ensure container is on gateway network
-                run_cmd(f"docker network connect {DOCKER_NETWORK} {target_container} 2>/dev/null || true")
+                # Ensure container is attached to its isolated per-app network (and Caddy is attached too)
+                run_cmd(["docker", "network", "connect", app_net, target_container], check=False)
 
                 journal["phase"] = "healthcheck"
                 save_deploy_journal(name, journal)
@@ -2009,9 +2693,9 @@ networks:
                 notify_deploy_failed(name, target_slot, current_slot, commit, err_msg, triggered_by, phase="build")
                 clear_deploy_journal(name)
                 if compose_file.exists() and override_file.exists():
-                    run_cmd(f"docker compose -p {name}-{target_slot} -f {compose_file.name} -f {override_file.name} down 2>/dev/null || true", cwd=app_dir)
+                    run_cmd(["docker", "compose", "-p", f"{name}-{target_slot}", "-f", compose_file.name, "-f", override_file.name, "down"], cwd=app_dir, check=False)
                 else:
-                    run_cmd(f"docker rm -f {target_container} 2>/dev/null || true")
+                    run_cmd(["docker", "rm", "-f", target_container], check=False)
                 if current_slot:
                     print(f"==> Existing slot '{current_slot}' remains live and serving traffic. Zero downtime maintained.")
                 if triggered_by == "autodeploy":
@@ -2026,10 +2710,10 @@ networks:
                 # Resumed directly at healthcheck after a reboot: ensure target container is started without rebuilding
                 print(f"==> Ensuring already-built target container '{target_container}' is running...")
                 if compose_file.exists() and override_file.exists():
-                    run_cmd(f"docker compose -p {name}-{target_slot} -f {compose_file.name} -f {override_file.name} up -d", cwd=app_dir)
+                    run_cmd(["docker", "compose", "-p", f"{name}-{target_slot}", "-f", compose_file.name, "-f", override_file.name, "up", "-d"], cwd=app_dir)
                 else:
-                    run_cmd(f"docker start {target_container} 2>/dev/null || true")
-                run_cmd(f"docker network connect {DOCKER_NETWORK} {target_container} 2>/dev/null || true")
+                    run_cmd(["docker", "start", target_container], check=False)
+                run_cmd(["docker", "network", "connect", DOCKER_NETWORK, target_container], check=False)
 
             healthy = run_healthcheck(target_container, port, health_path, timeout=health_timeout)
             if not healthy:
@@ -2038,7 +2722,7 @@ networks:
                 err_msg = f"Healthcheck timeout ({health_timeout}s) at http://{target_container}:{port}{health_path}"
                 print(f"\n[DEPLOYMENT FAILED] Target container '{target_container}' failed healthcheck!")
                 print("==> Recent container logs:")
-                logs = run_cmd(f"docker logs --tail 30 {target_container}", capture=True)
+                logs = run_cmd(["docker", "logs", "--tail", "30", target_container], capture=True, check=False)
                 print(logs)
 
                 # Record failure in SQLite, alert Telegram & clear journal
@@ -2048,9 +2732,9 @@ networks:
 
                 print(f"==> Tearing down failed container '{target_container}'...")
                 if compose_file.exists() and override_file.exists():
-                    run_cmd(f"docker compose -p {name}-{target_slot} -f {compose_file.name} -f {override_file.name} down", cwd=app_dir)
+                    run_cmd(["docker", "compose", "-p", f"{name}-{target_slot}", "-f", compose_file.name, "-f", override_file.name, "down"], cwd=app_dir, check=False)
                 else:
-                    run_cmd(f"docker rm -f {target_container} 2>/dev/null || true")
+                    run_cmd(["docker", "rm", "-f", target_container], check=False)
 
                 if current_slot:
                     print(f"==> Existing slot '{current_slot}' remains live and serving traffic. Zero downtime maintained.")
@@ -2068,15 +2752,24 @@ networks:
             print(f"==> Routing traffic in Caddy to '{target_container}:{port}'...")
             CONF_DIR.mkdir(parents=True, exist_ok=True)
             caddy_file = CONF_DIR / f"{name}.caddy"
+            prev_caddy = caddy_file.read_bytes() if caddy_file.exists() else None
             redirects = cfg.get("redirects") or cfg.get("redirect")
-            caddy_file.write_text(generate_caddy_rule(
+            new_rule = generate_caddy_rule(
                 name, domain, port, target_container, redirects=redirects,
                 access_log_skip_paths=cfg.get("access_log_skip_paths"),
                 cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
                 preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
                 wildcard_tls=cfg.get("wildcard_tls"),
-            ))
-            reload_caddy()
+            )
+            try:
+                _atomic_write_text(caddy_file, new_rule, mode=0o644)
+                reload_caddy()
+            except Exception:
+                if prev_caddy is None:
+                    caddy_file.unlink(missing_ok=True)
+                else:
+                    caddy_file.write_bytes(prev_caddy)
+                raise
 
             # Save state immediately after traffic switch (before connection drain sleep)
             new_state = {
@@ -2101,9 +2794,10 @@ networks:
             time.sleep(DRAIN_SECONDS)
             old_override = app_dir / f".lamo-override-{current_slot}.yml"
             if compose_file.exists() and old_override.exists():
-                run_cmd(f"docker compose -p {name}-{current_slot} -f {compose_file.name} -f {old_override.name} down", cwd=app_dir)
+                run_cmd(["docker", "compose", "-p", f"{name}-{current_slot}", "-f", compose_file.name, "-f", old_override.name, "down"], cwd=app_dir, check=False)
             else:
-                run_cmd(f"docker stop {old_container} >/dev/null 2>&1 && docker rm {old_container} >/dev/null 2>&1 || true")
+                run_cmd(["docker", "stop", old_container], check=False)
+                run_cmd(["docker", "rm", old_container], check=False)
             print(f"==> Old slot '{old_container}' decommissioned.")
 
         # Record success in SQLite & alert Telegram
@@ -2147,8 +2841,8 @@ def start_app(name: str):
     validate_app_name(name)
     cfg = load_app_config(name)
     state = load_app_state(name)
-    slot = state.get("active_slot") or "blue"
-    container = state.get("container") or f"{name}-{slot}"
+    slot = state.get("active_slot") if state.get("active_slot") in VALID_SLOTS else "blue"
+    container = validate_container_name_for_app(name, state.get("container"), fallback_slot=slot)
     app_dir = cfg["_app_dir"] if cfg else APPS_DIR / name
 
     print(f"==> Starting Bover app '{name}' (slot {slot}, container {container})...")
@@ -2156,11 +2850,11 @@ def start_app(name: str):
     override_file = app_dir / f".lamo-override-{slot}.yml"
 
     if compose_file.exists() and override_file.exists():
-        run_cmd(f"docker compose -p {name}-{slot} -f {compose_file.name} -f {override_file.name} up -d", cwd=app_dir)
+        run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose_file.name, "-f", override_file.name, "up", "-d"], cwd=app_dir)
     else:
-        run_cmd(f"docker start {container} 2>/dev/null || true")
+        run_cmd(["docker", "start", container], check=False)
 
-    run_cmd(f"docker network connect {DOCKER_NETWORK} {container} 2>/dev/null || true")
+    run_cmd(["docker", "network", "connect", DOCKER_NETWORK, container], check=False)
 
     # Check if an interrupted deployment journal exists from before a reboot
     journal = load_deploy_journal(name)
@@ -2192,15 +2886,15 @@ def stop_app(name: str):
     validate_app_name(name)
     print(f"==> Stopping Bover app '{name}'...")
     state = load_app_state(name)
-    slot = state.get("active_slot") or "blue"
+    slot = state.get("active_slot") if state.get("active_slot") in VALID_SLOTS else "blue"
     app_dir = APPS_DIR / name
     compose_file = app_dir / "docker-compose.yml"
     override_file = app_dir / f".lamo-override-{slot}.yml"
 
     if compose_file.exists() and override_file.exists():
-        run_cmd(f"docker compose -p {name}-{slot} -f {compose_file.name} -f {override_file.name} down", cwd=app_dir)
+        run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose_file.name, "-f", override_file.name, "down"], cwd=app_dir)
     else:
-        run_cmd(f"docker stop {name}-blue {name}-green 2>/dev/null || true")
+        run_cmd(["docker", "stop", f"{name}-blue", f"{name}-green"], check=False)
     refresh_docker_cache()
     print(f"==> App '{name}' stopped.")
 
@@ -2309,6 +3003,7 @@ def manage_env(target="shared", set_vars=None, unset_vars=None):
         title = "Server-Wide Shared Secrets & Variables (/opt/apps/shared/.env)"
         target_name = "shared"
     else:
+        validate_app_name(target)
         env_dir = APPS_DIR / target
         if not env_dir.exists():
             print(f"ERROR: App '{target}' not found in {APPS_DIR}.")
@@ -2403,6 +3098,48 @@ def manage_env(target="shared", set_vars=None, unset_vars=None):
     print("")
 
 
+def _cleanup_app_ssh_deploy_key(name: str):
+    """Revoke local SSH deploy key files and Host stanza for a decommissioned app."""
+    ssh_dir = APPS_DIR / ".ssh"
+    for suffix in ("", ".pub"):
+        kp = ssh_dir / f"id_deploy_{name}{suffix}"
+        if kp.exists() or kp.is_symlink():
+            try:
+                kp.unlink()
+            except OSError:
+                pass
+    ssh_cfg = ssh_dir / "config"
+    if ssh_cfg.exists() and not ssh_cfg.is_symlink():
+        try:
+            alias_header = f"Host github.com-{name}"
+            lines = ssh_cfg.read_text().splitlines(keepends=True)
+            out_lines = []
+            skipping = False
+            for line in lines:
+                stripped = line.strip()
+                if stripped == alias_header:
+                    skipping = True
+                    continue
+                if skipping and stripped.startswith("Host "):
+                    skipping = False
+                if not skipping:
+                    out_lines.append(line)
+            _atomic_write_text(ssh_cfg, "".join(out_lines), mode=0o600)
+        except Exception:
+            pass
+
+
+def _cleanup_app_managed_secrets(name: str):
+    """Remove encrypted and materialized managed secrets for a decommissioned app (best-effort)."""
+    for root in (MANAGED_SECRET_STORE, MANAGED_SECRET_RUNTIME):
+        scope_dir = root / name
+        if scope_dir.exists() and scope_dir.is_dir():
+            try:
+                shutil.rmtree(scope_dir)
+            except Exception:
+                pass
+
+
 def remove_app(name, keep_data=False, force=False):
     """
     Decommission and remove an application cleanly:
@@ -2410,10 +3147,11 @@ def remove_app(name, keep_data=False, force=False):
     2. Remove Caddy ALB route and reload Caddy with zero downtime.
     3. Stop and disable systemd service.
     4. Remove Docker images for this app.
-    5. Clean up SQLite database records.
-    6. Create a safety archive before removing /opt/apps/<name>.
+    5. Create a safety archive before removing /opt/apps/<name>.
+    6. Clean up OS user, SSH deploy keys, managed secrets, and SQLite database records.
     7. Send Telegram notification.
     """
+    validate_app_name(name)
     app_dir = APPS_DIR / name
     if not app_dir.exists():
         print(f"ERROR: Application '{name}' not found in {APPS_DIR}.")
@@ -2443,8 +3181,8 @@ def remove_app(name, keep_data=False, force=False):
         override = app_dir / f".lamo-override-{slot}.yml"
         compose = app_dir / "docker-compose.yml"
         if compose.exists() and override.exists():
-            run_cmd(f"docker compose -p {name}-{slot} -f {compose.name} -f {override.name} down 2>/dev/null || true", cwd=app_dir)
-        run_cmd(f"docker rm -f {name}-{slot} 2>/dev/null || true")
+            run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose.name, "-f", override.name, "down"], cwd=app_dir, check=False)
+        run_cmd(["docker", "rm", "-f", f"{name}-{slot}"], check=False)
 
     # 2. Remove Caddy routing and hot-reload
     print(f"==> [2/6] Removing Caddy ALB routing rule...")
@@ -2456,22 +3194,27 @@ def remove_app(name, keep_data=False, force=False):
 
     # 3. Stop and disable systemd service
     print(f"==> [3/6] Disabling systemd service...")
-    sudo_pfx = "sudo " if os.geteuid() != 0 else ""
-    run_cmd(f"{sudo_pfx}systemctl stop bover-app@{name} 2>/dev/null || true")
-    run_cmd(f"{sudo_pfx}systemctl disable bover-app@{name} 2>/dev/null || true")
+    _systemctl_app_action("stop", name)
+    _systemctl_app_action("disable", name)
 
     # 4. Remove Docker images
     print(f"==> [4/6] Pruning Docker images for '{name}'...")
-    run_cmd(f"docker rmi -f $(docker images '{name}' -q) 2>/dev/null || true")
-    run_cmd("docker image prune -f >/dev/null 2>&1 || true")
+    img_ids = run_cmd(["docker", "images", name, "-q"], capture=True, check=False).split()
+    if img_ids:
+        run_cmd(["docker", "rmi", "-f", *img_ids], check=False)
+    run_cmd(["docker", "image", "prune", "-f"], check=False)
 
     # 5. Create pre-decommission safety backup
     print(f"==> [5/6] Creating pre-decommission safety archive...")
     backup_dir = APPS_DIR / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time())
-    backup_file = backup_dir / f"{name}-pre-decommission-{ts}.tar.gz"
-    run_cmd(f"tar -czf {backup_file} -C {APPS_DIR} {name}")
+    ts_str = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_file = backup_dir / f"{name}-pre-decommission-{ts_str}.tar.gz"
+    run_cmd(["tar", "-czf", str(backup_file), "-C", str(APPS_DIR), "--", name])
+    try:
+        os.chmod(backup_file, 0o600)
+    except OSError:
+        pass
     print(f"  [✓] Safety backup stored in: {backup_file}")
 
     # Delete or preserve data
@@ -2479,7 +3222,7 @@ def remove_app(name, keep_data=False, force=False):
         print(f"==> Preserving persistent data in {app_dir / 'data'} as requested.")
         for item in app_dir.iterdir():
             if item.name != "data":
-                if item.is_dir():
+                if item.is_dir() and not item.is_symlink():
                     shutil.rmtree(item, ignore_errors=True)
                 else:
                     item.unlink(missing_ok=True)
@@ -2487,15 +3230,19 @@ def remove_app(name, keep_data=False, force=False):
         shutil.rmtree(app_dir, ignore_errors=True)
         print(f"  [✓] Application folder {app_dir} deleted.")
 
+    # Revoke SSH deploy keys & managed secrets
+    _cleanup_app_ssh_deploy_key(name)
+    _cleanup_app_managed_secrets(name)
+
     # Clean up dedicated app system user via scoped bover-helper
-    clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)[:18].lower()
-    app_username = f"app_{clean_name}"
-    sudo_pfx = "sudo " if os.geteuid() != 0 else ""
     helper_bin = Path("/usr/local/bin/bover-helper")
+    pfx = ["sudo", "-n"] if os.geteuid() != 0 else []
     if helper_bin.exists():
-        run_cmd(f"{sudo_pfx}/usr/local/bin/bover-helper user-delete {shlex.quote(name)} 2>/dev/null || true")
+        run_cmd([*pfx, str(helper_bin), "user-delete", name], check=False)
     else:
-        run_cmd(f"{sudo_pfx}userdel {app_username} 2>/dev/null || true")
+        resolved = _resolve_existing_app_user(name)
+        app_username = resolved[0] if resolved else _canonical_app_username(name)
+        run_cmd([*pfx, "userdel", app_username], check=False)
 
     # 6. Clean up SQLite database records
     print(f"==> [6/6] Cleaning up database records...")
@@ -2509,16 +3256,19 @@ def remove_app(name, keep_data=False, force=False):
         conn.execute("DELETE FROM cron_executions WHERE app = ?", (name,))
         conn.execute("DELETE FROM cron_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM watchdog_state WHERE app = ?", (name,))
+        conn.execute("DELETE FROM app_audits WHERE app = ?", (name,))
+        conn.execute("DELETE FROM backup_retries WHERE app = ?", (name,))
+        conn.execute("DELETE FROM metrics WHERE container LIKE ?", (f"{name}-%",))
 
     # Telegram Alert
     hostname = socket.gethostname() or "server"
     refresh_docker_cache()
     alert_text = (
         f"🗑️ <b>App Decommissioned</b>\n"
-        f"App: <code>{name}</code>\n"
-        f"Domain: <code>{domain}</code>\n"
-        f"Node: <code>{hostname}</code>\n"
-        f"Archive: <code>{backup_file.name}</code>\n"
+        f"App: <code>{html.escape(name)}</code>\n"
+        f"Domain: <code>{html.escape(str(domain))}</code>\n"
+        f"Node: <code>{html.escape(hostname)}</code>\n"
+        f"Archive: <code>{html.escape(backup_file.name)}</code>\n"
         f"Status: Route removed, containers destroyed, zero downtime maintained."
     )
     send_telegram(alert_text)
@@ -2531,27 +3281,24 @@ def remove_app(name, keep_data=False, force=False):
 def check_autodeploy():
     """
     Continuous Deployment & Crash Recovery:
-    1. Resume any interrupted deployments (.bover-deploy-journal.json) across all apps.
+    1. Resume any interrupted deployments (.bover-deploy-journal.json) for authorized apps.
     2. Poll remote repositories for apps with auto_deploy=true and deploy new commits.
     """
-    configs = get_all_app_configs()
-    if not configs:
-        return
-
-    for cfg_path in configs:
-        try:
-            with open(cfg_path, "r") as f:
-                data = json.load(f)
-        except Exception:
-            continue
-
-        name = data.get("name")
-        if not name:
-            continue
-
-        # 1. Crash recovery: if a previous deployment was interrupted by a VPS reboot, resume it first
+    for name, _cfg_path, data in iter_valid_app_configs():
+        # 1. Crash recovery: resume interrupted deployment only if auto_deploy is enabled
+        #    OR journal file is owned by the current bover user (prevents app_<name> bypassing auto_deploy=false)
+        journal_path = APPS_DIR / name / ".bover-deploy-journal.json"
         journal = load_deploy_journal(name)
-        if journal and not is_deploy_locked(name):
+        journal_trusted = False
+        if journal and journal_path.exists() and not journal_path.is_symlink():
+            if data.get("auto_deploy"):
+                journal_trusted = True
+            else:
+                try:
+                    journal_trusted = (os.lstat(journal_path).st_uid == os.geteuid())
+                except OSError:
+                    journal_trusted = False
+        if journal and journal_trusted and not is_deploy_locked(name):
             phase = journal.get("phase", "git_sync")
             print(f"[AutoRecovery] Interrupted deployment detected for '{name}' at phase '{phase}'. Resuming...")
             try:
@@ -2564,7 +3311,14 @@ def check_autodeploy():
             continue
 
         repo = data.get("repo")
-        branch = data.get("branch", "master")
+        try:
+            branch = validate_git_branch(data.get("branch", "master"))
+            if repo:
+                repo = validate_repo_url(repo)
+        except ValueError as exc:
+            print(f"[AutoDeploy] Skipping '{name}': {exc}", file=sys.stderr)
+            continue
+
         app_dir = APPS_DIR / name
 
         if not repo and not (app_dir / ".git").exists():
@@ -2581,9 +3335,9 @@ def check_autodeploy():
         ci_alerts = data.get("ci_failure_alerts") is True
         if ci_alerts:
             refs.append(f"{CI_FAILURE_TAG_PREFIX}*")
-        cmd = shlex.join(["git", "ls-remote", "--refs", remote_target, *refs])
+        cmd_argv = _safe_git_argv("ls-remote", "--refs", "--", remote_target, *refs)
         try:
-            out = run_cmd(cmd, capture=True, cwd=app_dir if (app_dir / ".git").exists() else None)
+            out = run_cmd(cmd_argv, capture=True, cwd=app_dir if (app_dir / ".git").exists() else None, timeout=30)
         except Exception:
             continue
         remote_refs = dict(line.split("\t", 1)[::-1] for line in out.splitlines() if "\t" in line)
@@ -2601,7 +3355,7 @@ def check_autodeploy():
         deployed_commit = (state.get("commit") or "").strip()
 
         if not deployed_commit and (app_dir / ".git").exists():
-            deployed_commit = run_cmd("git rev-parse --short HEAD", capture=True, cwd=app_dir)
+            deployed_commit = run_cmd(_safe_git_argv("rev-parse", "--short", "HEAD"), capture=True, cwd=app_dir)
 
         if remote_sha and remote_sha != deployed_commit:
             windowed = data.get("dependency_deploy_window") is not None
@@ -2626,9 +3380,10 @@ def check_autodeploy():
 
 @contextmanager
 def get_db():
-    """Context manager for SQLite connections that guarantees commit and close."""
-    conn = sqlite3.connect(DB_PATH)
+    """Context manager for SQLite connections with WAL mode and busy_timeout to prevent timer lock contention."""
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     try:
+        conn.execute("PRAGMA busy_timeout = 5000")
         yield conn
         conn.commit()
     finally:
@@ -2639,6 +3394,15 @@ def init_db():
     """Initialize the SQLite database for historical metrics and deployment audit logs."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with get_db() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except Exception:
+            pass
+        try:
+            if DB_PATH.exists():
+                os.chmod(DB_PATH, 0o600)
+        except OSError:
+            pass
         # Container metrics table
         conn.execute("""
             CREATE TABLE IF NOT EXISTS metrics (
@@ -3300,9 +4064,32 @@ def probe_app_health(container_name: str, port: int, health_path: str = "/") -> 
     - Inspects container state (running, healthy, IP, uptime) via Unix socket
     - Probes HTTP response code and latency directly over container bridge network
     """
-    path = str(health_path or "/").strip()
-    if not path.startswith("/"):
-        path = "/" + path
+    try:
+        safe_port = validate_port(port)
+        path = validate_health_path(health_path)
+    except ValueError as exc:
+        return {
+            "alive": False,
+            "container_state": "invalid",
+            "health_state": "",
+            "ip": "-",
+            "responding": False,
+            "http_code": None,
+            "latency_ms": None,
+            "error": str(exc),
+        }
+
+    if not container_name or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", str(container_name)):
+        return {
+            "alive": False,
+            "container_state": "invalid",
+            "health_state": "",
+            "ip": "-",
+            "responding": False,
+            "http_code": None,
+            "latency_ms": None,
+            "error": "Invalid container name",
+        }
 
     fast_info = _inspect_container_fast(container_name)
     if fast_info is not None:
@@ -3312,8 +4099,13 @@ def probe_app_health(container_name: str, port: int, health_path: str = "/") -> 
         c_ip = fast_info["ip"]
     else:
         insp = run_cmd(
-            f"docker inspect --format '{{{{.State.Status}}}}|{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{end}}}}|{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}}{{{{end}}}}' {container_name} 2>/dev/null || true",
-            capture=True
+            [
+                "docker", "inspect", "--format",
+                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                "--", container_name,
+            ],
+            capture=True,
+            check=False,
         )
         if not insp or "|" not in insp:
             return {
@@ -3330,7 +4122,11 @@ def probe_app_health(container_name: str, port: int, health_path: str = "/") -> 
         c_status = parts[0].strip() if len(parts) > 0 else "unknown"
         h_status = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
         c_ip = parts[2].strip() if len(parts) > 2 else ""
-        ps_out = run_cmd(f"docker ps --filter name={container_name} --format '{{{{.Status}}}}'", capture=True) or c_status
+        ps_out = run_cmd(
+            ["docker", "ps", "--filter", f"name=^/{container_name}$", "--format", "{{.Status}}"],
+            capture=True,
+            check=False,
+        ) or c_status
 
     if c_status != "running":
         return {
@@ -3349,7 +4145,7 @@ def probe_app_health(container_name: str, port: int, health_path: str = "/") -> 
         start_t = time.time()
         hc = None
         try:
-            hc = http.client.HTTPConnection(c_ip, int(port), timeout=2.0)
+            hc = http.client.HTTPConnection(c_ip, safe_port, timeout=2.0)
             hc.request("GET", path, headers={"Host": container_name, "User-Agent": "Bover-Probe/1.0", "Connection": "close"})
             hresp = hc.getresponse()
             http_code = hresp.status
@@ -3375,11 +4171,16 @@ def probe_app_health(container_name: str, port: int, health_path: str = "/") -> 
                 except Exception:
                     pass
 
-    # Fallback: probe via caddy-gateway container on the gateway network
-    health_url = f"http://{container_name}:{port}{path}"
+    # Fallback: probe via caddy-gateway container on the gateway network (shell=False)
+    health_url = f"http://{container_name}:{safe_port}{path}"
     start_t = time.time()
-    probe_cmd = f"docker exec {CADDY_CONTAINER} wget -S --spider -T 3 {health_url} 2>&1"
-    out = run_cmd(probe_cmd, capture=True)
+    res = subprocess.run(
+        ["docker", "exec", CADDY_CONTAINER, "wget", "-S", "--spider", "-T", "3", "--", health_url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    out = res.stdout or ""
     elapsed_ms = round((time.time() - start_t) * 1000, 1)
 
     code_match = re.search(r"HTTP/\d\.\d\s+(\d+)", out)
@@ -4250,18 +5051,14 @@ def measure_app_disk(name):
 
 def sample_disk_metrics(now):
     """Sample disk usage for all configured apps and persist to SQLite."""
-    configs = get_all_app_configs()
-    if not configs:
+    valid_configs = iter_valid_app_configs()
+    if not valid_configs:
         return
     rows = []
-    for cfg_path in configs:
+    for app_name, _cfg_path, _data in valid_configs:
         try:
-            with open(cfg_path) as f:
-                d = json.load(f)
-            app_name = d.get("name")
-            if app_name:
-                tot, data, code, img = measure_app_disk(app_name)
-                rows.append((now, app_name, tot, data, code, img))
+            tot, data, code, img = measure_app_disk(app_name)
+            rows.append((now, app_name, tot, data, code, img))
         except Exception:
             pass
     if rows:
@@ -4283,17 +5080,12 @@ def show_disk(target_app=None):
     init_db()
     now = int(time.time())
 
-    configs = get_all_app_configs()
     app_names = []
     if target_app:
+        validate_app_name(target_app)
         app_names = [target_app]
-    elif configs:
-        for c in configs:
-            try:
-                with open(c) as f:
-                    app_names.append(json.load(f)["name"])
-            except Exception:
-                pass
+    else:
+        app_names = [app_name for app_name, _cfg_path, _data in iter_valid_app_configs()]
 
     if not app_names:
         print("No applications configured yet. Use 'lamo add' to deploy your first app.")
@@ -4651,7 +5443,10 @@ def detect_project_type_and_port(app_dir):
 
 
 def setup_deploy_key_for_repo(repo_url, app_name):
-    """Ensure an ed25519 deploy key exists for this repo and verify GitHub access."""
+    """Ensure an ed25519 deploy key exists for this repo and verify GitHub access safely (shell=False)."""
+    validate_app_name(app_name)
+    repo_url = validate_repo_url(repo_url)
+
     ssh_dir = APPS_DIR / ".ssh"
     ssh_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -4664,14 +5459,14 @@ def setup_deploy_key_for_repo(repo_url, app_name):
     ssh_config = ssh_dir / "config"
 
     # 1. Generate key if not present
-    node_host = (run_cmd("hostname", capture=True) or "server").strip()
+    node_host = (socket.gethostname() or "server").strip()
     if not key_path.exists():
         print(f"==> Generating dedicated ed25519 deploy key for '{app_name}'...")
-        run_cmd(f'ssh-keygen -t ed25519 -N "" -f {key_path} -C "deploy@{node_host}-{app_name}"')
+        run_cmd(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", f"deploy@{node_host}-{app_name}"])
         key_path.chmod(0o600)
         pub_path.chmod(0o644)
 
-    # 2. Configure SSH alias in /opt/apps/.ssh/config
+    # 2. Configure SSH alias in /opt/apps/.ssh/config (exact Host line match)
     alias_host = f"github.com-{app_name}"
     alias_block = f"""
 Host {alias_host}
@@ -4681,15 +5476,30 @@ Host {alias_host}
     IdentitiesOnly yes
 """
     existing_cfg = ssh_config.read_text() if ssh_config.exists() else ""
-    if alias_host not in existing_cfg:
+    has_exact_host = any(line.strip() == f"Host {alias_host}" for line in existing_cfg.splitlines())
+    if not has_exact_host:
         with open(ssh_config, "a") as f:
             f.write(alias_block)
         ssh_config.chmod(0o600)
 
-    # Also add known_hosts for github.com if missing
+    # Pin GitHub's official SSH host public keys instead of unverified TOFU ssh-keyscan
     known_hosts = ssh_dir / "known_hosts"
-    if not known_hosts.exists() or "github.com" not in known_hosts.read_text():
-        run_cmd(f"ssh-keyscan -H github.com >> {known_hosts} 2>/dev/null || true")
+    has_gh_key = False
+    if known_hosts.exists():
+        chk = subprocess.run(
+            ["ssh-keygen", "-F", "github.com", "-f", str(known_hosts)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        has_gh_key = (chk.returncode == 0 and bool((chk.stdout or "").strip()))
+    if not has_gh_key:
+        with open(known_hosts, "a") as f:
+            f.write(GITHUB_PINNED_KNOWN_HOSTS)
+        try:
+            known_hosts.chmod(0o600)
+        except OSError:
+            pass
 
     # 3. Rewrite repository URL to use host alias if it points to github.com
     adjusted_url = repo_url
@@ -4699,11 +5509,11 @@ Host {alias_host}
         clean_path = repo_url.replace("https://github.com/", "")
         adjusted_url = f"git@{alias_host}:{clean_path}"
 
-    # 4. Test connectivity to remote
+    # 4. Test connectivity to remote (shell=False, explicit '--' terminator)
     print(f"==> Verifying repository access with GitHub...")
     res = subprocess.run(
-        f"git ls-remote {adjusted_url} HEAD",
-        shell=True,
+        _safe_git_argv("ls-remote", "--", adjusted_url, "HEAD"),
+        shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -4743,10 +5553,12 @@ Host {alias_host}
 
 def wizard_add_app(repo_url):
     """Interactive wizard to configure and deploy a new app from a Git repository."""
+    repo_url = validate_repo_url(repo_url)
     raw_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "").lower()
-    app_name = re.sub(r'[^a-z0-9\-]', '', raw_name)
-    if not app_name:
+    app_name = re.sub(r'[^a-z0-9\-]', '', raw_name).strip("-")[:32]
+    if not app_name or app_name in RESERVED_APP_NAMES:
         app_name = "myapp"
+    validate_app_name(app_name)
 
     print("")
     print("=" * 80)
@@ -4760,18 +5572,18 @@ def wizard_add_app(repo_url):
     app_dir = APPS_DIR / app_name
     app_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clone repository
+    # Clone repository safely (shell=False, explicit '--' separator)
     git_dir = app_dir / ".git"
     if not git_dir.exists():
         print(f"==> Cloning repository into {app_dir}...")
         try:
-            run_cmd(f"git clone {adjusted_repo} {app_dir}")
+            run_cmd(_safe_git_argv("clone", "--", adjusted_repo, str(app_dir)))
         except Exception as e:
             print(f"ERROR: git clone failed: {e}")
             sys.exit(1)
     else:
         print(f"==> Repository already cloned at {app_dir}. Pulling latest changes...")
-        run_cmd("git pull", cwd=app_dir)
+        run_cmd(_safe_git_argv("pull"), cwd=app_dir)
 
     # Detect project type
     proj_type, def_port, def_health = detect_project_type_and_port(app_dir)
@@ -4921,29 +5733,25 @@ def sync_all():
     """Synchronize all app.json configs into Caddy routes and verify routing."""
     print("==> Synchronizing 'app.json' services with Caddy...")
     CONF_DIR.mkdir(parents=True, exist_ok=True)
-    configs = get_all_app_configs()
     found = 0
-    for cfg in configs:
+    for name, cfg, data in iter_valid_app_configs():
         try:
-            with open(cfg) as f:
-                data = json.load(f)
-            name = data.get("name")
             domain = data.get("domain")
             port = data.get("port")
             state = load_app_state(name)
-            target = state.get("container") or f"{name}-blue"
+            target = validate_container_name_for_app(name, state.get("container"), fallback_slot=state.get("active_slot") or "blue")
 
             if name and domain and port:
                 caddy_file = CONF_DIR / f"{name}.caddy"
                 redirects = data.get("redirects") or data.get("redirect")
                 caddy_file.write_text(generate_caddy_rule(
-                    name, domain, port, target, redirects=redirects,
+                    name, domain, validate_port(port), target, redirects=redirects,
                     access_log_skip_paths=data.get("access_log_skip_paths"),
                     cloudflare_proxy_cidrs=data.get("cloudflare_proxy_cidrs"),
                     preserve_upstream_security_headers=data.get("preserve_upstream_security_headers") is True,
                     wildcard_tls=data.get("wildcard_tls"),
                 ))
-                run_cmd(f"docker network connect {DOCKER_NETWORK} {target} 2>/dev/null || true")
+                run_cmd(["docker", "network", "connect", DOCKER_NETWORK, target], check=False)
                 print(f"Synchronized: {name} ({domain} -> {target}:{port})")
                 found += 1
         except Exception as e:
@@ -4955,8 +5763,8 @@ def sync_all():
 
 def list_apps():
     """List all managed applications, deployment slots, domains, and health status."""
-    configs = get_all_app_configs()
-    if not configs:
+    valid_configs = iter_valid_app_configs()
+    if not valid_configs:
         print("No services configured yet. Use 'lamo add' or create /opt/apps/<name>/app.json.")
         return
 
@@ -4975,15 +5783,12 @@ def list_apps():
     print("")
     print(f"{'SERVICE':<14} {'DOMAIN':<28} {'SLOT':<8} {'DEPLOYS':<12} {'CONTAINER':<18} {'STATUS'}")
     print("-" * 98)
-    for cfg in configs:
+    for name, _cfg, data in valid_configs:
         try:
-            with open(cfg) as f:
-                data = json.load(f)
-            name = data.get("name", "")
             domain = data.get("domain", "")
             state = load_app_state(name)
             slot = state.get("active_slot") or "-"
-            container = state.get("container") or f"{name}-blue"
+            container = validate_container_name_for_app(name, state.get("container"), fallback_slot=state.get("active_slot") or "blue")
 
             summary = get_deployment_summary(name)
             if summary["total"] > 0:
@@ -4996,7 +5801,7 @@ def list_apps():
             if status_map is not None:
                 status = status_map.get(container, "stopped")
             else:
-                ps = run_cmd(f"docker ps --filter name={container} --format '{{{{.Status}}}}'", capture=True)
+                ps = run_cmd(["docker", "ps", "--filter", f"name=^/{container}$", "--format", "{{.Status}}"], capture=True, check=False)
                 status = ps if ps else "stopped"
             print(f"{name:<14} {domain:<28} {slot:<8} {deploy_str:<12} {container:<18} {status}")
         except Exception:
@@ -5008,11 +5813,11 @@ def logs_app(name: str, lines: int = 100, follow: bool = False):
     """Tail logs for an app's active container safely without shell expansion."""
     validate_app_name(name)
     state = load_app_state(name)
-    container = state.get("container") or f"{name}-blue"
+    container = validate_container_name_for_app(name, state.get("container"), fallback_slot=state.get("active_slot") or "blue")
     cmd = ["docker", "logs", "--tail", str(int(lines))]
     if follow:
         cmd.append("-f")
-    cmd.append(container)
+    cmd.extend(["--", container])
     subprocess.run(cmd)
 
 
@@ -5021,21 +5826,106 @@ def logs_app(name: str, lines: int = 100, follow: bool = False):
 # ==============================================================================
 
 S3_CONFIG_FILE = VAULT_DIR / "s3.json"
+MAX_S3_GET_BYTES = 512 * 1024 * 1024   # 512 MiB cap for downloaded backup archive
+MAX_S3_LIST_BYTES = 16 * 1024 * 1024   # 16 MiB cap for XML listing page
+MAX_TAR_MEMBERS = 20000
+MAX_TAR_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB decompression cap
+
+
+class _S3NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects on S3 SigV4 requests to prevent leaking Authorization/x-amz-* headers."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError(f"S3 SigV4 blocked HTTP {code} redirect to prevent credential leakage")
+
+
+def _validate_s3_endpoint(endpoint_url: str) -> Tuple[Optional[str], Optional[str], str]:
+    """Validate S3 endpoint enforces HTTPS (plaintext HTTP permitted only for local loopback test mocks)."""
+    clean_endpoint = str(endpoint_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(clean_endpoint)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.netloc
+    hostname = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return clean_endpoint, host, ""
+    if scheme == "http" and hostname in ("127.0.0.1", "localhost", "::1"):
+        return clean_endpoint, host, ""
+    return None, None, f"Refusing insecure or invalid S3 endpoint URL (HTTPS required): {endpoint_url}"
+
+
+def _s3_open(req: urllib.request.Request, timeout: int = 120):
+    """Execute S3 HTTP request with redirect following strictly disabled."""
+    opener = urllib.request.build_opener(_S3NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def _read_capped(stream, max_bytes: int) -> bytes:
+    """Read at most max_bytes from a response stream (compatible with mock streams whose read() takes no args)."""
+    try:
+        data = stream.read(max_bytes + 1)
+    except TypeError:
+        data = stream.read()
+    if len(data) > max_bytes:
+        raise ValueError(f"Response payload exceeded maximum allowed size ({max_bytes} bytes)")
+    return data
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file using fixed 64 KiB streaming chunks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def load_s3_config() -> Optional[Dict[str, Any]]:
-    """Load S3 / Cloudflare R2 backup credentials securely from vault."""
-    if not S3_CONFIG_FILE.exists():
-        return None
+    """
+    Load S3 / Cloudflare R2 backup credentials from encrypted vault (.vault/s3.enc),
+    with transparent backward-compatible fallback to legacy plaintext .vault/s3.json.
+    """
+    enc_data = load_vault_secret("s3")
+    if isinstance(enc_data, dict) and enc_data.get("bucket") and enc_data.get("access_key"):
+        return enc_data
+    legacy_file = VAULT_DIR / "s3.json"
+    if legacy_file.exists() and not legacy_file.is_symlink():
+        try:
+            with open(legacy_file) as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("bucket"):
+                return data
+        except Exception:
+            pass
+    if S3_CONFIG_FILE != legacy_file and S3_CONFIG_FILE.exists() and not S3_CONFIG_FILE.is_symlink():
+        try:
+            with open(S3_CONFIG_FILE) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return None
+
+
+def migrate_plaintext_s3_vault() -> bool:
+    """Migrate legacy plaintext /opt/apps/.vault/s3.json into encrypted /opt/apps/.vault/s3.enc."""
+    legacy_file = VAULT_DIR / "s3.json"
+    if not legacy_file.exists() or legacy_file.is_symlink():
+        return False
     try:
-        with open(S3_CONFIG_FILE) as f:
-            return json.load(f)
+        data = json.loads(legacy_file.read_text())
+        if isinstance(data, dict) and data.get("bucket") and data.get("access_key"):
+            save_vault_secret("s3", data)
+            legacy_file.unlink(missing_ok=True)
+            return True
     except Exception:
-        return None
+        pass
+    return False
 
 
-def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = None, secret_key: Optional[str] = None, bucket: Optional[str] = None):
-    """Interactive or parameter-based secure Cloudflare R2 / S3 credentials configuration."""
+def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = None, secret_key: Optional[str] = None, bucket: Optional[str] = None, encrypt_backups: Optional[bool] = None):
+    """Interactive or parameter-based secure Cloudflare R2 / S3 credentials configuration (encrypted at rest)."""
     VAULT_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(VAULT_DIR, 0o700)
@@ -5089,38 +5979,46 @@ def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = N
         "access_key": access_key,
         "secret_key": secret_key,
         "bucket": bucket,
+        "encrypt_backups": bool(existing.get("encrypt_backups", True) if encrypt_backups is None else encrypt_backups),
         "configured_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(S3_CONFIG_FILE, "w") as f:
-        json.dump(s3_data, f, indent=2)
-    try:
-        os.chmod(S3_CONFIG_FILE, 0o600)
-    except Exception:
-        pass
-    print("✓ Cloudflare R2 backup credentials saved securely in vault (/opt/apps/.vault/s3.json mode 0600).")
+    save_vault_secret("s3", s3_data)
+    # Remove legacy plaintext s3.json if present
+    for legacy in {VAULT_DIR / "s3.json", S3_CONFIG_FILE}:
+        if legacy.exists():
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
+    print("✓ Cloudflare R2 backup credentials saved encrypted in vault (/opt/apps/.vault/s3.enc mode 0600).")
 
 
-def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: bytes, access_key: str, secret_key: str, region: str = "auto") -> Tuple[bool, str]:
+def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: Union[bytes, Path], access_key: str, secret_key: str, region: str = "auto") -> Tuple[bool, str]:
     """
-    Upload payload to S3 / Cloudflare R2 using AWS Signature Version 4.
-    Self-contained pure Python implementation with zero third-party pip dependencies.
+    Upload payload (bytes or streaming Path) to S3 / Cloudflare R2 using AWS Signature Version 4.
+    Enforces HTTPS, percent-encodes keys, and blocks 3xx credential-forwarding redirects.
     """
-    clean_endpoint = endpoint_url.strip().rstrip("/")
-    # Extract host
-    m = re.match(r"^https?://([^/]+)", clean_endpoint)
-    if not m:
-        return False, f"Invalid S3 endpoint URL: {endpoint_url}"
-    host = m.group(1)
+    clean_endpoint, host, ep_err = _validate_s3_endpoint(endpoint_url)
+    if ep_err:
+        return False, ep_err
 
     t = datetime.now(timezone.utc)
     amz_date = t.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = t.strftime("%Y%m%d")
 
-    clean_key = key.lstrip("/")
-    canonical_uri = f"/{bucket}/{clean_key}"
+    encoded_bucket = urllib.parse.quote(str(bucket).strip("/"), safe="")
+    encoded_key = urllib.parse.quote(str(key).lstrip("/"), safe="/")
+    canonical_uri = f"/{encoded_bucket}/{encoded_key}"
     full_url = f"{clean_endpoint}{canonical_uri}"
 
-    payload_hash = hashlib.sha256(data).hexdigest()
+    if isinstance(data, Path):
+        payload_hash = _sha256_file(data)
+        content_len = data.stat().st_size
+        body_obj = open(data, "rb")
+    else:
+        payload_hash = hashlib.sha256(data).hexdigest()
+        content_len = len(data)
+        body_obj = data
 
     canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
     signed_headers = "host;x-amz-content-sha256;x-amz-date"
@@ -5140,50 +6038,55 @@ def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: bytes, access_k
     signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     auth_header = f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
 
-    import urllib.request
-    import urllib.error
+    content_type = "application/octet-stream" if str(key).endswith(".enc") else "application/gzip"
     req = urllib.request.Request(
         full_url,
-        data=data,
+        data=body_obj,
         method="PUT",
         headers={
             "Host": host,
+            "Content-Length": str(content_len),
             "x-amz-date": amz_date,
             "x-amz-content-sha256": payload_hash,
             "Authorization": auth_header,
-            "Content-Type": "application/gzip",
+            "Content-Type": content_type,
         }
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with _s3_open(req, timeout=120) as resp:
             if resp.status in (200, 204):
                 return True, "OK"
             return False, f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        body = _read_capped(e, 4096).decode("utf-8", errors="replace")
         return False, f"HTTP {e.code}: {body[:250]}"
     except Exception as e:
         return False, str(e)
+    finally:
+        if isinstance(data, Path) and hasattr(body_obj, "close"):
+            try:
+                body_obj.close()
+            except Exception:
+                pass
 
 
 def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secret_key: str, region: str = "auto") -> Tuple[bool, Union[bytes, str]]:
     """
     Download object payload from S3 / Cloudflare R2 using AWS Signature Version 4.
-    Self-contained pure Python implementation with zero third-party pip dependencies.
+    Enforces HTTPS, percent-encodes keys, caps payload size, and blocks 3xx redirects.
     """
-    clean_endpoint = endpoint_url.strip().rstrip("/")
-    m = re.match(r"^https?://([^/]+)", clean_endpoint)
-    if not m:
-        return False, f"Invalid S3 endpoint URL: {endpoint_url}"
-    host = m.group(1)
+    clean_endpoint, host, ep_err = _validate_s3_endpoint(endpoint_url)
+    if ep_err:
+        return False, ep_err
 
     t = datetime.now(timezone.utc)
     amz_date = t.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = t.strftime("%Y%m%d")
 
-    clean_key = key.lstrip("/")
-    canonical_uri = f"/{bucket}/{clean_key}"
+    encoded_bucket = urllib.parse.quote(str(bucket).strip("/"), safe="")
+    encoded_key = urllib.parse.quote(str(key).lstrip("/"), safe="/")
+    canonical_uri = f"/{encoded_bucket}/{encoded_key}"
     full_url = f"{clean_endpoint}{canonical_uri}"
 
     payload_hash = hashlib.sha256(b"").hexdigest()
@@ -5206,8 +6109,6 @@ def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secr
     signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     auth_header = f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
 
-    import urllib.request
-    import urllib.error
     req = urllib.request.Request(
         full_url,
         method="GET",
@@ -5220,12 +6121,12 @@ def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secr
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with _s3_open(req, timeout=120) as resp:
             if resp.status in (200, 206):
-                return True, resp.read()
+                return True, _read_capped(resp, MAX_S3_GET_BYTES)
             return False, f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        body = _read_capped(e, 4096).decode("utf-8", errors="replace")
         return False, f"HTTP {e.code}: {body[:250]}"
     except Exception as e:
         return False, str(e)
@@ -5234,92 +6135,102 @@ def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secr
 def s3_sigv4_list(endpoint_url: str, bucket: str, prefix: str = "", access_key: str = "", secret_key: str = "", region: str = "auto") -> Tuple[bool, Union[List[Dict[str, Any]], str]]:
     """
     List objects in S3 / Cloudflare R2 bucket using AWS Signature Version 4 and ListObjectsV2.
-    Returns list of dicts with keys: 'key', 'size', 'last_modified'.
+    Supports pagination (up to 10 pages), enforces HTTPS, blocks redirects, and caps XML response size.
     """
-    import urllib.parse
     import xml.etree.ElementTree as ET
 
-    clean_endpoint = endpoint_url.strip().rstrip("/")
-    m = re.match(r"^https?://([^/]+)", clean_endpoint)
-    if not m:
-        return False, f"Invalid S3 endpoint URL: {endpoint_url}"
-    host = m.group(1)
+    clean_endpoint, host, ep_err = _validate_s3_endpoint(endpoint_url)
+    if ep_err:
+        return False, ep_err
 
-    t = datetime.now(timezone.utc)
-    amz_date = t.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = t.strftime("%Y%m%d")
-
-    canonical_uri = f"/{bucket}"
-    params = [("list-type", "2")]
-    if prefix:
-        params.append(("prefix", prefix))
-    params.sort(key=lambda x: x[0])
-    canonical_qs = "&".join(f"{urllib.parse.quote(k, safe='')}={urllib.parse.quote(v, safe='')}" for k, v in params)
-
-    full_url = f"{clean_endpoint}{canonical_uri}?{canonical_qs}"
-    payload_hash = hashlib.sha256(b"").hexdigest()
-
-    canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    signed_headers = "host;x-amz-content-sha256;x-amz-date"
-    canonical_request = f"GET\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-
-    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
-    string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+    encoded_bucket = urllib.parse.quote(str(bucket).strip("/"), safe="")
+    canonical_uri = f"/{encoded_bucket}"
+    objects: List[Dict[str, Any]] = []
+    continuation_token: Optional[str] = None
 
     def sign_key(key_bytes, msg):
         return hmac.new(key_bytes, msg.encode("utf-8"), hashlib.sha256).digest()
 
-    k_date = sign_key(("AWS4" + secret_key).encode("utf-8"), date_stamp)
-    k_region = sign_key(k_date, region)
-    k_service = sign_key(k_region, "s3")
-    k_signing = sign_key(k_service, "aws4_request")
-
-    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-    auth_header = f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
-
-    import urllib.request
-    import urllib.error
-    req = urllib.request.Request(
-        full_url,
-        method="GET",
-        headers={
-            "Host": host,
-            "x-amz-date": amz_date,
-            "x-amz-content-sha256": payload_hash,
-            "Authorization": auth_header,
-        }
-    )
-
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
-            root = ET.fromstring(data)
-            objects = []
-            for elem in root.iter():
-                if elem.tag.endswith("Contents"):
-                    key_val = ""
-                    size_val = 0
-                    mod_val = ""
-                    for child in elem:
-                        if child.tag.endswith("Key") and child.text:
-                            key_val = child.text
-                        elif child.tag.endswith("Size") and child.text:
-                            try:
-                                size_val = int(child.text)
-                            except Exception:
-                                size_val = 0
-                        elif child.tag.endswith("LastModified") and child.text:
-                            mod_val = child.text
-                    if key_val:
-                        objects.append({
-                            "key": key_val,
-                            "size": size_val,
-                            "last_modified": mod_val,
-                        })
-            objects.sort(key=lambda x: x.get("last_modified", "") or x.get("key", ""), reverse=True)
-            return True, objects
+        for _page in range(10):
+            t = datetime.now(timezone.utc)
+            amz_date = t.strftime("%Y%m%dT%H%M%SZ")
+            date_stamp = t.strftime("%Y%m%d")
+
+            params = [("list-type", "2")]
+            if prefix:
+                params.append(("prefix", prefix))
+            if continuation_token:
+                params.append(("continuation-token", continuation_token))
+            params.sort(key=lambda x: x[0])
+            canonical_qs = "&".join(f"{urllib.parse.quote(k, safe='')}={urllib.parse.quote(v, safe='')}" for k, v in params)
+
+            full_url = f"{clean_endpoint}{canonical_uri}?{canonical_qs}"
+            payload_hash = hashlib.sha256(b"").hexdigest()
+
+            canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+            signed_headers = "host;x-amz-content-sha256;x-amz-date"
+            canonical_request = f"GET\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+
+            credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+            string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+
+            k_date = sign_key(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+            k_region = sign_key(k_date, region)
+            k_service = sign_key(k_region, "s3")
+            k_signing = sign_key(k_service, "aws4_request")
+
+            signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+            auth_header = f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+
+            req = urllib.request.Request(
+                full_url,
+                method="GET",
+                headers={
+                    "Host": host,
+                    "x-amz-date": amz_date,
+                    "x-amz-content-sha256": payload_hash,
+                    "Authorization": auth_header,
+                }
+            )
+            with _s3_open(req, timeout=30) as resp:
+                data = _read_capped(resp, MAX_S3_LIST_BYTES)
+                root = ET.fromstring(data)
+                is_truncated = False
+                next_token = None
+                for elem in root.iter():
+                    if elem.tag.endswith("IsTruncated") and elem.text:
+                        is_truncated = elem.text.strip().lower() == "true"
+                    elif elem.tag.endswith("NextContinuationToken") and elem.text:
+                        next_token = elem.text.strip()
+                    elif elem.tag.endswith("Contents"):
+                        key_val = ""
+                        size_val = 0
+                        mod_val = ""
+                        for child in elem:
+                            if child.tag.endswith("Key") and child.text:
+                                key_val = child.text
+                            elif child.tag.endswith("Size") and child.text:
+                                try:
+                                    size_val = int(child.text)
+                                except Exception:
+                                    size_val = 0
+                            elif child.tag.endswith("LastModified") and child.text:
+                                mod_val = child.text
+                        if key_val:
+                            objects.append({
+                                "key": key_val,
+                                "size": size_val,
+                                "last_modified": mod_val,
+                            })
+                if not is_truncated or not next_token:
+                    break
+                continuation_token = next_token
+
+        objects.sort(key=lambda x: x.get("last_modified", "") or x.get("key", ""), reverse=True)
+        return True, objects
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        body = _read_capped(e, 4096).decode("utf-8", errors="replace")
         return False, f"HTTP {e.code}: {body[:250]}"
     except Exception as e:
         return False, str(e)
@@ -5349,7 +6260,8 @@ def inspect_sqlite_database(db_path: Path) -> Dict[str, Any]:
         return res
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+        encoded_db = urllib.parse.quote(str(db_path.resolve()), safe="/")
+        conn = sqlite3.connect(f"file:{encoded_db}?mode=ro", uri=True, timeout=10.0)
         cursor = conn.cursor()
 
         # 1. PRAGMA integrity_check
@@ -5383,7 +6295,7 @@ def inspect_sqlite_database(db_path: Path) -> Dict[str, Any]:
         table_counts = {}
         for tbl in tables:
             try:
-                escaped_tbl = f'"{tbl}"'
+                escaped_tbl = '"' + str(tbl).replace('"', '""') + '"'
                 cursor.execute(f"SELECT COUNT(*) FROM {escaped_tbl}")
                 cnt = cursor.fetchone()[0]
                 table_counts[tbl] = cnt
@@ -5402,33 +6314,66 @@ def inspect_sqlite_database(db_path: Path) -> Dict[str, Any]:
     return res
 
 
+def _safe_extract_tar_gz(tar_path: Path, dest_dir: Path) -> None:
+    """Safely extract a tar.gz archive rejecting symlinks, hardlinks, devices, path traversal, and tar bombs."""
+    dest_root = dest_dir.resolve()
+    total_size = 0
+    member_count = 0
+    with tarfile.open(tar_path, "r:gz") as tar:
+        safe_members = []
+        for member in tar.getmembers():
+            member_count += 1
+            if member_count > MAX_TAR_MEMBERS:
+                raise ValueError(f"Archive exceeds maximum member limit ({MAX_TAR_MEMBERS})")
+            if member.issym() or member.islnk() or member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"Disallowed special archive member type: {member.name}")
+            norm = os.path.normpath(member.name)
+            if os.path.isabs(member.name) or norm.startswith("..") or "/../" in f"/{norm}/":
+                raise ValueError(f"Dangerous path in archive member: {member.name}")
+            target = (dest_root / norm).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"Archive member escapes extraction root: {member.name}")
+            total_size += max(0, int(member.size or 0))
+            if total_size > MAX_TAR_EXTRACTED_BYTES:
+                raise ValueError(f"Archive exceeds maximum decompressed size ({MAX_TAR_EXTRACTED_BYTES} bytes)")
+            safe_members.append(member)
+        try:
+            tar.extractall(path=dest_root, members=safe_members, filter="data")
+        except TypeError:
+            tar.extractall(path=dest_root, members=safe_members)
+
+
 def verify_backup_archive(tar_path: Path, app_name: Optional[str] = None, source_label: str = "") -> Tuple[bool, Dict[str, Any]]:
     """
-    Extract a backup tar.gz archive in a sandbox temp directory, inspect its metadata,
-    configuration, secrets, and run deep SQLite PRAGMA integrity checks on all database files.
+    Extract a backup archive (.tar.gz or encrypted .tar.gz.enc) in a sandbox temp directory,
+    inspect its metadata, configuration, secrets, and run deep SQLite PRAGMA integrity checks.
     """
-    import tempfile
-    import tarfile
-
     if not tar_path.exists():
         return False, {"error": f"Backup file '{tar_path}' does not exist."}
 
     archive_size = tar_path.stat().st_size
-    archive_sha256 = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    archive_sha256 = _sha256_file(tar_path)
 
     temp_dir = Path(tempfile.mkdtemp(prefix="bover_verify_"))
     try:
+        os.chmod(temp_dir, 0o700)
+        actual_tar = tar_path
+        is_encrypted = tar_path.name.endswith(".enc")
+        if is_encrypted:
+            actual_tar = temp_dir / "decrypted.tar.gz"
+            try:
+                vault_decrypt_file(tar_path, actual_tar)
+            except Exception as exc:
+                return False, {"error": f"Encrypted archive decryption failed: {exc}"}
+        extract_dir = temp_dir / "extracted"
+        extract_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            with tarfile.open(tar_path, "r:gz") as tar:
-                for member in tar.getmembers():
-                    if ".." in member.name or member.name.startswith("/"):
-                        raise ValueError(f"Dangerous path in archive member: {member.name}")
-                tar.extractall(path=temp_dir)
+            _safe_extract_tar_gz(actual_tar, extract_dir)
         except Exception as e:
             return False, {"error": f"Archive extraction failed (corrupted gzip or invalid tar): {e}"}
 
         # 1. Metadata check
-        meta_file = temp_dir / "backup-metadata.json"
+        meta_file = extract_dir / "backup-metadata.json"
         metadata = {}
         if meta_file.exists():
             try:
@@ -5437,7 +6382,7 @@ def verify_backup_archive(tar_path: Path, app_name: Optional[str] = None, source
                 pass
 
         # 2. App config & secrets check
-        app_json = temp_dir / "app.json"
+        app_json = extract_dir / "app.json"
         app_json_valid = False
         app_json_data = {}
         if app_json.exists():
@@ -5447,7 +6392,7 @@ def verify_backup_archive(tar_path: Path, app_name: Optional[str] = None, source
             except Exception:
                 pass
 
-        env_file = temp_dir / ".env"
+        env_file = extract_dir / ".env"
         env_vars_count = 0
         if env_file.exists():
             try:
@@ -5456,11 +6401,13 @@ def verify_backup_archive(tar_path: Path, app_name: Optional[str] = None, source
                 pass
 
         # 3. Persistent data & database verification
-        data_dir = temp_dir / "data"
+        data_dir = extract_dir / "data"
         db_reports = []
         non_db_files = []
         if data_dir.exists():
             for item in data_dir.rglob("*"):
+                if item.is_symlink():
+                    continue
                 if item.is_file():
                     if item.suffix in (".db", ".sqlite", ".sqlite3"):
                         report = inspect_sqlite_database(item)
@@ -5480,6 +6427,7 @@ def verify_backup_archive(tar_path: Path, app_name: Optional[str] = None, source
         is_valid = bool(app_json_valid and all_dbs_ok)
         result = {
             "valid": is_valid,
+            "encrypted": is_encrypted,
             "archive_size": archive_size,
             "archive_sha256": archive_sha256,
             "source_label": source_label or tar_path.name,
@@ -5824,11 +6772,65 @@ def notify_backup_result(app_name: str, success: bool, destination_key: Optional
     send_telegram(text)
 
 
+def _stage_data_dir_safe(src_root: Path, dst_root: Path, verified_databases: List[Dict[str, Any]], app_name: str, is_root_level: bool = True) -> None:
+    """
+    Recursively stage regular files and directories from src_root into dst_root.
+    Strictly skips symlinks, FIFOs, sockets, and device nodes to prevent host secret exfiltration
+    or backup deadlocks, and uses percent-encoded read-only SQLite URIs for hot DB backups.
+    """
+    import stat as _stat
+    root_real = Path(os.path.realpath(str(src_root)))
+    for entry in os.scandir(src_root):
+        try:
+            st = os.lstat(entry.path)
+        except OSError:
+            continue
+        if _stat.S_ISLNK(st.st_mode):
+            print(f"[Backup] Security: skipping symlink in data directory: {entry.name}", file=sys.stderr)
+            continue
+        if _stat.S_ISFIFO(st.st_mode) or _stat.S_ISSOCK(st.st_mode) or _stat.S_ISCHR(st.st_mode) or _stat.S_ISBLK(st.st_mode):
+            print(f"[Backup] Security: skipping special file in data directory: {entry.name}", file=sys.stderr)
+            continue
+        item = Path(entry.path)
+        item_real = Path(os.path.realpath(str(item)))
+        if item_real != root_real and root_real not in item_real.parents:
+            continue
+        if _stat.S_ISREG(st.st_mode):
+            dest_file = dst_root / item.name
+            if is_root_level and item.suffix in (".db", ".sqlite", ".sqlite3"):
+                try:
+                    encoded_item = urllib.parse.quote(str(item_real), safe="/")
+                    conn = sqlite3.connect(f"file:{encoded_item}?mode=ro", uri=True, timeout=30.0)
+                    dest_conn = sqlite3.connect(str(dest_file))
+                    conn.backup(dest_conn)
+                    dest_conn.close()
+                    conn.close()
+                except Exception:
+                    shutil.copy2(item, dest_file, follow_symlinks=False)
+                finally:
+                    reconcile_app_permissions(app_name)
+
+                db_report = inspect_sqlite_database(dest_file)
+                if not db_report.get("valid"):
+                    raise RuntimeError(
+                        f"Database backup integrity check failed for '{item.name}': "
+                        f"{db_report.get('error') or db_report.get('integrity_check')}"
+                    )
+                verified_databases.append(db_report)
+            else:
+                shutil.copy2(item, dest_file, follow_symlinks=False)
+        elif _stat.S_ISDIR(st.st_mode) and item.name != "lost+found":
+            sub_dst = dst_root / item.name
+            sub_dst.mkdir(parents=True, exist_ok=True)
+            _stage_data_dir_safe(item, sub_dst, verified_databases, app_name, is_root_level=False)
+
+
 def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, float]:
     """
     Perform a consistent hot backup of an app's data directory and upload to Cloudflare R2.
     For SQLite databases, runs non-blocking hot backup (sqlite3.backup).
-    Includes app.json, environment secrets (.env), shared variables, and backup metadata.
+    Rejects symlinks/special files, supports optional AES-256-CBC archive encryption,
+    and excludes server-wide shared/.env unless explicitly opted in.
     """
     validate_app_name(app_name)
     cfg = load_app_config(app_name)
@@ -5850,62 +6852,40 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
         host_data_str = vols[0].split(":")[0]
         host_data_dir = Path(host_data_str)
 
-    import tarfile
-    import tempfile
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
     temp_dir = Path(tempfile.mkdtemp(prefix=f"bover_backup_{app_name}_"))
+    os.chmod(temp_dir, 0o700)
     tar_path = temp_dir / f"backup_{app_name}_{timestamp}.tar.gz"
+    encrypt_archive = bool(cfg.get("encrypt_backups", s3_cfg.get("encrypt_backups", False)))
 
     start_time = time.time()
     try:
         staging_dir = temp_dir / "staging"
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         data_staging = staging_dir / "data"
-        data_staging.mkdir(parents=True, exist_ok=True)
+        data_staging.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-        # 1. Hot-backup persistent data files & databases
+        # 1. Hot-backup persistent data files & databases (symlink & special-file safe)
         reconcile_app_permissions(app_name)
-        verified_databases = []
-        if host_data_dir and host_data_dir.exists():
-            for item in host_data_dir.iterdir():
-                if item.is_file():
-                    if item.suffix in (".db", ".sqlite", ".sqlite3"):
-                        hot_dest = data_staging / item.name
-                        try:
-                            conn = sqlite3.connect(f"file:{item}?mode=ro", uri=True, timeout=30.0)
-                            dest_conn = sqlite3.connect(str(hot_dest))
-                            conn.backup(dest_conn)
-                            dest_conn.close()
-                            conn.close()
-                        except Exception:
-                            shutil.copy2(item, hot_dest)
-                        finally:
-                            reconcile_app_permissions(app_name)
-
-                        # Deep integrity verification on the backed up copy before upload
-                        db_report = inspect_sqlite_database(hot_dest)
-                        if not db_report.get("valid"):
-                            raise RuntimeError(f"Database backup integrity check failed for '{item.name}': {db_report.get('error') or db_report.get('integrity_check')}")
-                        verified_databases.append(db_report)
-                    else:
-                        shutil.copy2(item, data_staging / item.name)
-                elif item.is_dir() and item.name != "lost+found":
-                    shutil.copytree(item, data_staging / item.name)
+        verified_databases: List[Dict[str, Any]] = []
+        if host_data_dir and host_data_dir.exists() and not host_data_dir.is_symlink():
+            _stage_data_dir_safe(host_data_dir, data_staging, verified_databases, app_name, is_root_level=True)
 
         # 2. Include application configuration (app.json)
         app_json_path = app_dir / "app.json"
-        if app_json_path.exists():
-            shutil.copy2(app_json_path, staging_dir / "app.json")
+        if app_json_path.exists() and not app_json_path.is_symlink():
+            shutil.copy2(app_json_path, staging_dir / "app.json", follow_symlinks=False)
 
         # 3. Include application secrets (.env)
         app_env_path = app_dir / ".env"
-        if app_env_path.exists():
-            shutil.copy2(app_env_path, staging_dir / ".env")
+        if app_env_path.exists() and not app_env_path.is_symlink():
+            shutil.copy2(app_env_path, staging_dir / ".env", follow_symlinks=False)
 
-        # 4. Include server-wide shared environment if present
-        shared_env_path = APPS_DIR / "shared" / ".env"
-        if shared_env_path.exists() and shared_env_path.stat().st_size > 0:
-            shutil.copy2(shared_env_path, staging_dir / "shared.env")
+        # 4. Include server-wide shared environment ONLY if explicitly opted in
+        if cfg.get("include_shared_env") is True:
+            shared_env_path = APPS_DIR / "shared" / ".env"
+            if shared_env_path.exists() and not shared_env_path.is_symlink() and shared_env_path.stat().st_size > 0:
+                shutil.copy2(shared_env_path, staging_dir / "shared.env", follow_symlinks=False)
 
         # 5. Include self-documenting backup manifest
         app_state = load_app_state(app_name)
@@ -5915,8 +6895,9 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
             "active_slot": app_state.get("active_slot"),
             "commit": app_state.get("commit"),
             "deployed_at": app_state.get("deployed_at"),
-            "hostname": run_cmd("hostname", capture=True) or "server",
-            "backup_version": 2,
+            "hostname": socket.gethostname() or "server",
+            "backup_version": 3 if encrypt_archive else 2,
+            "encrypted": encrypt_archive,
             "databases": verified_databases,
         }
         (staging_dir / "backup-metadata.json").write_text(json.dumps(metadata, indent=2))
@@ -5931,16 +6912,22 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
             if not tar_test.getmembers():
                 raise RuntimeError("Backup archive is unexpectedly empty.")
 
-        file_size = tar_path.stat().st_size
-        tar_data = tar_path.read_bytes()
+        upload_path = tar_path
+        if encrypt_archive:
+            enc_path = temp_dir / f"{tar_path.name}.enc"
+            vault_encrypt_file(tar_path, enc_path)
+            upload_path = enc_path
 
-        r2_key = f"{app_name}/backup_{app_name}_{timestamp}.tar.gz"
+        file_size = upload_path.stat().st_size
+        r2_key = f"{app_name}/{upload_path.name}"
         endpoint = s3_cfg.get("endpoint_url") or f"https://{s3_cfg['account_id']}.r2.cloudflarestorage.com"
+        # Pass Path when using real s3_sigv4_put for streaming, or bytes for small archives/mocks
+        upload_payload: Union[bytes, Path] = upload_path if file_size > 16 * 1024 * 1024 else upload_path.read_bytes()
         success, err = s3_sigv4_put(
             endpoint_url=endpoint,
             bucket=s3_cfg["bucket"],
             key=r2_key,
-            data=tar_data,
+            data=upload_payload,
             access_key=s3_cfg["access_key"],
             secret_key=s3_cfg["secret_key"]
         )
@@ -5962,14 +6949,15 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
             )
 
         if success:
-            # Store local rolling copy for instant offline restore
+            # Store local rolling copy for instant offline restore (restricted to 0600 inside 0700 dir)
             local_backup_dir = APPS_DIR / "backups" / app_name
             try:
-                local_backup_dir.mkdir(parents=True, exist_ok=True)
-                local_dest = local_backup_dir / tar_path.name
-                shutil.copy2(tar_path, local_dest)
+                (APPS_DIR / "backups").mkdir(mode=0o700, parents=True, exist_ok=True)
+                local_backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                local_dest = local_backup_dir / upload_path.name
+                shutil.copy2(upload_path, local_dest)
                 try:
-                    os.chmod(local_dest, 0o640)
+                    os.chmod(local_dest, 0o600)
                 except Exception:
                     pass
             except Exception as e:
@@ -5984,7 +6972,8 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
                 db_names = ", ".join(f"{d['filename']}: ok ({d['total_tables']} tables, {d['total_records']} rows)" for d in verified_databases)
                 db_report_str = f"\n  • Integrity:     🟢 Verified ({db_names})"
             local_rot_str = f" · rotated: {pruned_count} old file(s) pruned, {format_bytes(freed_bytes)} freed" if pruned_count > 0 else ""
-            print(f"✓ Backup for '{app_name}' completed in {duration:.1f}s: r2://{s3_cfg['bucket']}/{r2_key} ({format_bytes(file_size)}){db_report_str}")
+            enc_tag = " [AES-256 encrypted]" if encrypt_archive else ""
+            print(f"✓ Backup for '{app_name}' completed in {duration:.1f}s: r2://{s3_cfg['bucket']}/{r2_key} ({format_bytes(file_size)}){enc_tag}{db_report_str}")
             print(f"  • Local Storage: 🟢 Retained in backups/{app_name}/ (retention: last {retention_days} days{local_rot_str})")
             return True, r2_key, file_size, duration
         else:
@@ -6253,7 +7242,7 @@ def cmd_backup_retries():
 
 def run_backups_batch(app_names: List[str], is_automated: bool = True) -> List[Dict[str, Any]]:
     """
-    Run backups sequentially for multiple applications on this server node,
+    Run backups sequentially for multiple applications with strict per-app exception isolation,
     and deliver a single consolidated Telegram notification for the whole server.
     """
     results = []
@@ -6261,7 +7250,15 @@ def run_backups_batch(app_names: List[str], is_automated: bool = True) -> List[D
     bucket = s3_cfg.get("bucket", "")
     for app in app_names:
         print(f"==> Running backup for '{app}'...")
-        success, r2_key_or_err, file_size, duration = run_app_backup(app, notify=False)
+        t0 = time.monotonic()
+        try:
+            success, r2_key_or_err, file_size, duration = run_app_backup(app, notify=False)
+        except Exception as exc:
+            success = False
+            r2_key_or_err = f"Unhandled backup error: {exc}"
+            file_size = 0
+            duration = round(time.monotonic() - t0, 2)
+            print(f"ERROR: Unhandled exception backing up '{app}': {exc}", file=sys.stderr)
         dest_key = f"r2://{bucket}/{r2_key_or_err}" if success else None
         error = None if success else r2_key_or_err
         retry_info = None
@@ -6281,19 +7278,11 @@ def run_backups_batch(app_names: List[str], is_automated: bool = True) -> List[D
 
 
 def backup_all():
-    """Run automated backup for all applications with auto_backup enabled."""
-    configs = get_all_app_configs()
+    """Run automated backup for all applications with auto_backup enabled (directory-bound)."""
     apps_to_backup = []
-    for cfg_path in configs:
-        try:
-            with open(cfg_path) as f:
-                d = json.load(f)
-            if d.get("auto_backup") in (True, "yes", "true", 1):
-                name = d.get("name")
-                if name:
-                    apps_to_backup.append(name)
-        except Exception as e:
-            print(f"Error checking {cfg_path}: {e}")
+    for name, _cfg_path, d in iter_valid_app_configs():
+        if d.get("auto_backup") in (True, "yes", "true", 1):
+            apps_to_backup.append(name)
 
     if not apps_to_backup:
         print("No applications currently have 'auto_backup: true' enabled in app.json.")
@@ -6631,27 +7620,27 @@ def notify_cron_result(app: str, job: Dict[str, Any], status: str, exit_code: Op
 
 
 def _resolve_active_container_for_cron(name: str) -> str:
-    """Resolve the active running container for an app (handling Blue/Green slots dynamically)."""
+    """Resolve the active running container for an app (strictly bound to app_name, shell=False)."""
+    validate_app_name(name)
     state = load_app_state(name)
-    candidate = state.get("container")
-    if candidate:
-        fast = _inspect_container_fast(candidate)
-        if fast and fast.get("state") == "running":
-            return candidate
-        ps = run_cmd(f"docker ps --filter name=^/{candidate}$ --format '{{{{.Names}}}}' 2>/dev/null || true", capture=True)
-        if ps:
-            return candidate
+    candidate = validate_container_name_for_app(name, state.get("container"), fallback_slot=state.get("active_slot") or "blue")
+    fast = _inspect_container_fast(candidate)
+    if fast and fast.get("state") == "running":
+        return candidate
+    ps = run_cmd(["docker", "ps", "--filter", f"name=^/{candidate}$", "--format", "{{.Names}}"], capture=True, check=False)
+    if ps:
+        return candidate
 
     for slot in ("blue", "green"):
         c_name = f"{name}-{slot}"
         fast = _inspect_container_fast(c_name)
         if fast and fast.get("state") == "running":
             return c_name
-        ps = run_cmd(f"docker ps --filter name=^/{c_name}$ --format '{{{{.Names}}}}' 2>/dev/null || true", capture=True)
+        ps = run_cmd(["docker", "ps", "--filter", f"name=^/{c_name}$", "--format", "{{.Names}}"], capture=True, check=False)
         if ps:
             return c_name
 
-    return candidate or f"{name}-blue"
+    return candidate
 
 
 def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "schedule", stream_output: bool = False) -> Dict[str, Any]:
@@ -6676,11 +7665,11 @@ def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "sc
     app_dir.mkdir(parents=True, exist_ok=True)
     init_db()
 
-    # 1. Overlap lock protection
+    # 1. Overlap lock protection (O_NOFOLLOW prevents symlink hijack)
     lock_fd = None
     if not allow_overlap:
         lock_file = app_dir / f".bover-cron-{job_id}.lock"
-        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o660)
+        lock_fd = _open_lock_nofollow(lock_file, 0o640)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, IOError):
@@ -6739,12 +7728,12 @@ def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "sc
             mem_str = str(raw_mem).strip().lower()
             mem_limit = mem_str if re.match(r"^[0-9]+[kmg]?$", mem_str) else "512m"
 
+            app_net = ensure_app_network(app_name)
             exec_cmd = [
                 "docker", "run", "--rm",
                 "--name", target_container,
-                "--network", DOCKER_NETWORK,
+                "--network", app_net,
                 "--user", f"{app_uid}:{app_uid}",
-                "--group-add", str(get_bover_gid()),
                 "--security-opt", "no-new-privileges:true",
                 "--pids-limit", "256",
                 "--cpus", cpu_limit,
@@ -6758,13 +7747,14 @@ def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "sc
             if app_env.exists():
                 exec_cmd.extend(["--env-file", str(app_env)])
 
-            for vol in resolve_app_volumes(cfg, app_dir):
+            for vol in resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir):
                 exec_cmd.extend(["-v", vol])
 
-            # Resolve best available image for app
-            image_ref = f"{app_name}:{active_slot}"
-            img_check = run_cmd(f"docker image inspect {shlex.quote(image_ref)} >/dev/null 2>&1 && echo OK || true", capture=True)
-            if "OK" not in img_check:
+            # Resolve best available image for app (shell=False)
+            active_slot_safe = active_slot if active_slot in VALID_SLOTS else "blue"
+            image_ref = f"{app_name}:{active_slot_safe}"
+            img_check = run_cmd(["docker", "image", "inspect", image_ref], capture=True, check=False)
+            if not img_check:
                 image_ref = f"{app_name}:latest"
 
             exec_cmd.extend([image_ref, "sh", "-c", command])
@@ -6808,7 +7798,7 @@ def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "sc
                 partial = te.stdout.decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else str(te.stdout)
             output_text = (partial.strip() + f"\n[Bover Cron] Command timed out after {timeout}s.").strip()
             if mode == "run":
-                run_cmd(f"docker rm -f {shlex.quote(target_container)} >/dev/null 2>&1 || true")
+                run_cmd(["docker", "rm", "-f", target_container], check=False)
         except Exception as exc:
             status = "FAILED"
             exit_code = 1
@@ -6889,24 +7879,15 @@ def cron_tick(now_ts: Optional[int] = None) -> List[Dict[str, Any]]:
 
     current_slot_ts = (now // 60) * 60
 
-    configs = get_all_app_configs()
-    if not configs:
+    valid_configs = iter_valid_app_configs()
+    if not valid_configs:
         return []
 
     due_tasks: List[Tuple[str, Dict[str, Any], str]] = []
 
     with get_db() as conn:
         conn.row_factory = sqlite3.Row
-        for cfg_path in configs:
-            try:
-                with open(cfg_path, "r") as f:
-                    cfg = json.load(f)
-            except Exception:
-                continue
-
-            app_name = cfg.get("name")
-            if not app_name:
-                continue
+        for app_name, _cfg_path, cfg in valid_configs:
 
             for job in get_app_crons(cfg):
                 if not job.get("enabled", True):
@@ -7291,19 +8272,29 @@ def audit_app(name: str, notify: bool = False) -> Dict[str, Any]:
     image_name = f"{name}:latest"
     if container:
         try:
-            inspect_img = run_cmd(f"docker inspect --format '{{{{.Config.Image}}}}' {container}", capture=True)
+            inspect_img = run_cmd(["docker", "inspect", "--format", "{{.Config.Image}}", "--", container], capture=True, check=False)
             if inspect_img and inspect_img.strip():
-                image_name = inspect_img.strip()
+                cand_img = inspect_img.strip()
+                if not cand_img.startswith("-") and not any(ch in cand_img for ch in ("\n", "\r", "\x00", " ")):
+                    image_name = cand_img
         except Exception:
             pass
 
     cves = []
     trivy_bin = shutil.which("trivy")
+    trivy_error = None
     if trivy_bin:
         try:
-            # Scan container image for HIGH and CRITICAL vulnerabilities with available fixes
-            cmd = f"{trivy_bin} image --cache-dir {APPS_DIR}/.cache/trivy --severity HIGH,CRITICAL --ignore-unfixed --format json {image_name}"
-            out = run_cmd(cmd, capture=True, cwd=APPS_DIR)
+            # Scan container image for HIGH and CRITICAL vulnerabilities with available fixes (shell=False)
+            cmd_argv = [
+                trivy_bin, "image",
+                "--cache-dir", str(APPS_DIR / ".cache" / "trivy"),
+                "--severity", "HIGH,CRITICAL",
+                "--ignore-unfixed",
+                "--format", "json",
+                "--", image_name,
+            ]
+            out = run_cmd(cmd_argv, capture=True, cwd=APPS_DIR)
             if out:
                 data = json.loads(out)
                 for res in data.get("Results", []):
@@ -7317,14 +8308,15 @@ def audit_app(name: str, notify: bool = False) -> Dict[str, Any]:
                             "title": (v.get("Title") or v.get("Description") or "")[:80],
                         })
         except Exception as e:
+            trivy_error = str(e)
             print(f"Warning: Trivy audit error on image '{image_name}': {e}", file=sys.stderr)
 
-    # Git upstream freshness check
+    # Git upstream freshness check (shell=False)
     git_behind = 0
     if (app_dir / ".git").exists():
         try:
-            run_cmd("git fetch -q origin", cwd=app_dir, timeout=10)
-            behind_str = run_cmd("git rev-list --count HEAD..@{u} 2>/dev/null", capture=True, cwd=app_dir)
+            run_cmd(_safe_git_argv("fetch", "-q", "origin"), cwd=app_dir, timeout=10)
+            behind_str = run_cmd(_safe_git_argv("rev-list", "--count", "HEAD..@{u}"), capture=True, cwd=app_dir, check=False)
             if behind_str and behind_str.strip().isdigit():
                 git_behind = int(behind_str.strip())
         except Exception:
@@ -7333,11 +8325,18 @@ def audit_app(name: str, notify: bool = False) -> Dict[str, Any]:
     crit_count = sum(1 for c in cves if c.get("severity") == "CRITICAL")
     high_count = sum(1 for c in cves if c.get("severity") == "HIGH")
 
-    # Record in database
+    # Record in database (fail closed: record 'error' when Trivy execution failed)
     init_db()
     try:
         now_ts = int(time.time())
-        status = "vulnerable" if (crit_count > 0 or high_count > 0) else ("outdated" if git_behind > 0 else "clean")
+        if trivy_error:
+            status = "error"
+        elif crit_count > 0 or high_count > 0:
+            status = "vulnerable"
+        elif git_behind > 0:
+            status = "outdated"
+        else:
+            status = "clean"
         with get_db() as conn:
             conn.execute(
                 "INSERT INTO app_audits (timestamp, app, critical_count, high_count, vulns_json, git_behind, status) "
@@ -7347,26 +8346,32 @@ def audit_app(name: str, notify: bool = False) -> Dict[str, Any]:
     except Exception:
         pass
 
-    return {
+    result_dict = {
         "app": name,
         "image": image_name,
-        "trivy_available": bool(trivy_bin),
+        "trivy_available": bool(trivy_bin) and trivy_error is None,
         "critical_count": crit_count,
         "high_count": high_count,
         "cves": cves,
         "git_behind": git_behind,
     }
+    if trivy_error:
+        result_dict["error"] = trivy_error
+    return result_dict
 
 
 def notify_audit_summary(results: List[Dict[str, Any]]):
-    """Send Telegram notification if any applications have critical/high CVEs or pending git commits."""
+    """Send Telegram notification if any applications have critical/high CVEs, audit errors, or pending git commits."""
     if not results:
         return
-    vuln_apps = [r for r in results if r.get("critical_count", 0) > 0 or r.get("high_count", 0) > 0 or r.get("git_behind", 0) > 0]
+    vuln_apps = [
+        r for r in results
+        if r.get("critical_count", 0) > 0 or r.get("high_count", 0) > 0 or r.get("git_behind", 0) > 0 or r.get("error")
+    ]
     if not vuln_apps:
         return
 
-    hostname = run_cmd("hostname", capture=True) or "server"
+    hostname = html.escape(run_cmd("hostname", capture=True) or "server")
     total_crit = sum(r.get("critical_count", 0) for r in results)
     total_high = sum(r.get("high_count", 0) for r in results)
     total_behind = sum(r.get("git_behind", 0) for r in results)
@@ -7383,21 +8388,23 @@ def notify_audit_summary(results: List[Dict[str, Any]]):
     lines.append("<b>Detalle por aplicación:</b>")
 
     for r in vuln_apps:
-        app = r["app"]
+        app = html.escape(str(r.get("app", "")))
         crit = r.get("critical_count", 0)
         high = r.get("high_count", 0)
-        img = r.get("image", "")
+        img = html.escape(str(r.get("image", "")))
         behind = r.get("git_behind", 0)
 
         lines.append(f"• 📦 <code>{app}</code> (<code>{img}</code>):")
+        if r.get("error"):
+            lines.append(f"   ↳ ⚠️ <b>Error de auditoría Trivy:</b> <code>{html.escape(str(r['error'])[:160])}</code>")
         if crit or high:
             lines.append(f"   ↳ 🔴 {crit} Crítico(s) | 🟠 {high} Alto(s)")
             for cve in r.get("cves", [])[:3]:
-                c_id = cve.get("id", "CVE")
-                pkg = cve.get("package", "pkg")
-                inst = cve.get("installed", "")
-                fix = cve.get("fixed", "")
-                sev = cve.get("severity", "")
+                c_id = html.escape(str(cve.get("id", "CVE")))
+                pkg = html.escape(str(cve.get("package", "pkg")))
+                inst = html.escape(str(cve.get("installed", "")))
+                fix = html.escape(str(cve.get("fixed", "")))
+                sev = html.escape(str(cve.get("severity", "")))
                 lines.append(f"      • <code>{c_id}</code> ({sev}) en <code>{pkg}</code> ({inst} ➔ <b>{fix}</b>)")
             if len(r.get("cves", [])) > 3:
                 lines.append(f"      • <i>...y {len(r['cves']) - 3} vulnerabilidad(es) más.</i>")
@@ -7420,15 +8427,10 @@ def cmd_audit(app_name: Optional[str] = None, notify: bool = False):
     if app_name:
         results = [audit_app(app_name, notify=notify)]
     else:
-        configs = get_all_app_configs()
         results = []
-        for cfg_path in configs:
+        for name, _cfg_path, _d in iter_valid_app_configs():
             try:
-                with open(cfg_path) as f:
-                    d = json.load(f)
-                name = d.get("name")
-                if name:
-                    results.append(audit_app(name, notify=notify))
+                results.append(audit_app(name, notify=notify))
             except Exception:
                 pass
 
@@ -7875,8 +8877,57 @@ def _format_downtime_duration(seconds):
     return " ".join(parts)
 
 
+class _SafeWatchdogRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow only same-host HTTPS redirects on port 443 (prevents host-namespace SSRF and HTTPS->HTTP downgrade)."""
+
+    def __init__(self, expected_host: str):
+        super().__init__()
+        self.expected_host = expected_host.lower()
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https":
+            raise urllib.error.URLError(f"Blocked non-HTTPS redirect to {parsed.scheme!r}")
+        target_host = (parsed.hostname or "").lower()
+        if target_host != self.expected_host:
+            raise urllib.error.URLError(f"Blocked cross-host redirect to {target_host!r}")
+        if parsed.port not in (None, 443):
+            raise urllib.error.URLError(f"Blocked redirect to non-443 port {parsed.port}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _validate_public_watchdog_url(url: str) -> Tuple[Optional[str], str]:
+    """Validate watchdog URL is a public FQDN HTTPS URL whose resolved IPs are globally routable."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return None, f"non-HTTPS scheme rejected: {parsed.scheme!r}"
+    if parsed.username or parsed.password or parsed.port not in (None, 443):
+        return None, "userinfo or non-443 port rejected"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or not _FQDN_RE.match(host):
+        return None, f"invalid public FQDN: {host!r}"
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return None, f"IP literal rejected: {host!r}"
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            ip_obj = ipaddress.ip_address(sockaddr[0])
+            if not ip_obj.is_global:
+                return None, f"non-public destination IP blocked: {ip_obj}"
+    except socket.gaierror as exc:
+        return None, f"DNS resolution failed: {exc}"
+    return host, ""
+
+
 def _probe_watchdog_url(url, health_path="/", timeout=10, retries=1):
-    """Probe public HTTPS endpoint via GET with a quick retry to avoid single-packet blips."""
+    """Probe public HTTPS endpoint via GET with SSRF guards and a quick retry."""
+    host, err = _validate_public_watchdog_url(url)
+    if err:
+        return False, None, err
+    opener = urllib.request.build_opener(_SafeWatchdogRedirectHandler(host))
     last_code = None
     last_err = ""
     attempts = max(1, retries + 1)
@@ -7887,7 +8938,7 @@ def _probe_watchdog_url(url, health_path="/", timeout=10, retries=1):
             headers={"User-Agent": "bover-watchdog/1.0"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 code = getattr(resp, "status", 200)
                 if 200 <= code < 400:
                     return True, code, ""
@@ -7922,30 +8973,27 @@ def run_watchdog_check(force=False, now=None):
     hostname = socket.gethostname() or "server"
 
     gw_state = run_cmd(
-        f"docker inspect --format '{{{{.State.Status}}}}' {CADDY_CONTAINER} 2>/dev/null || true",
+        ["docker", "inspect", "--format", "{{.State.Status}}", "--", CADDY_CONTAINER],
         capture=True,
         check=False,
     ).strip()
     gw_label = "🟢 running" if gw_state == "running" else f"🔴 {gw_state or 'stopped'}"
 
-    configs = get_all_app_configs()
+    valid_configs = iter_valid_app_configs()
     active_apps = set()
     results = []
 
     with get_db() as conn:
-        for cfg_path in configs:
-            try:
-                data = json.loads(cfg_path.read_text())
-            except Exception:
-                continue
-            name = (data.get("name") or cfg_path.parent.name).strip()
+        for name, _cfg_path, data in valid_configs:
             domain = (data.get("domain") or "").strip()
             if not name or not domain:
                 continue
             active_apps.add(name)
-            health_path = (data.get("healthcheck") or "/").strip() or "/"
-            if not health_path.startswith("/"):
-                health_path = "/" + health_path
+            try:
+                health_path = validate_health_path(data.get("healthcheck") or "/")
+            except ValueError as exc:
+                results.append({"app": name, "url": f"https://{domain}/", "ok": False, "status": "DOWN", "status_code": None, "error": str(exc), "consecutive_failures": 1})
+                continue
             url = f"https://{domain}{health_path}"
 
             ok, status_code, err = _probe_watchdog_url(url, health_path=health_path, timeout=timeout, retries=1)
@@ -8165,6 +9213,7 @@ def main():
     tg_p.add_argument("action", choices=["test", "send", "config"], nargs="?", default=None, help="Action ('test', 'send', 'config')")
     tg_p.add_argument("message", nargs="?", default=None, help="Message text if action is 'send'")
     tg_p.add_argument("--token", help="Telegram Bot Token (from @BotFather)")
+    tg_p.add_argument("--token-stdin", action="store_true", help="Read Telegram Bot Token securely from stdin")
     tg_p.add_argument("--chat-id", help="Telegram Chat ID")
     tg_p.add_argument("--test", action="store_true", help="Send a test notification")
     tg_p.add_argument("--send", help="Send a custom alert notification to Telegram")
@@ -8285,10 +9334,12 @@ def main():
 
     secret_p = subparsers.add_parser("secret", help="Manage node-encrypted credentials")
     secret_commands = secret_p.add_subparsers(dest="secret_action", required=True)
-    for action in ("set", "status"):
+    for action in ("set", "status", "backup", "restore", "delete"):
         secret_op = secret_commands.add_parser(action)
         secret_op.add_argument("scope")
         secret_op.add_argument("name")
+        if action == "backup":
+            secret_op.add_argument("--recipient", required=True)
     secret_commands.add_parser("install")
     secret_commands.add_parser("materialize")
     route_p = subparsers.add_parser("route", help="Apply active app routing from its manifest")
@@ -8318,7 +9369,7 @@ def main():
         if args.secret_action == "install":
             install_managed_secret_unit()
         else:
-            manage_secrets(args.secret_action, getattr(args, "scope", ""), getattr(args, "name", ""))
+            manage_secrets(args.secret_action, getattr(args, "scope", ""), getattr(args, "name", ""), getattr(args, "recipient", ""))
     elif args.command == "route":
         apply_app_route(args.name, enable_wildcard=args.enable_wildcard)
     elif args.command == "wildcard-dns":
@@ -8390,25 +9441,26 @@ def main():
             keep = int(cfg.get("keep_versions", 3)) if cfg else 3
             prune_app_versions(args.app, keep_versions=keep)
         else:
-            configs = get_all_app_configs()
-            for c_path in configs:
+            for aname, _c_path, d in iter_valid_app_configs():
                 try:
-                    with open(c_path) as f:
-                        d = json.load(f)
-                    aname = d.get("name")
                     keep = int(d.get("keep_versions", 3))
-                    if aname:
-                        prune_app_versions(aname, keep_versions=keep)
+                    prune_app_versions(aname, keep_versions=keep)
                 except Exception:
                     pass
-            run_cmd("docker image prune -f >/dev/null 2>&1 || true")
+            run_cmd(["docker", "image", "prune", "-f"], check=False)
     elif args.command == "autodeploy":
         check_autodeploy()
     elif args.command == "history":
         show_history(args.app, limit=args.limit)
     elif args.command == "telegram":
         action = getattr(args, "action", None)
-        if args.token and args.chat_id:
+        if getattr(args, "token_stdin", False) and args.chat_id:
+            stdin_token = sys.stdin.readline().strip()
+            if not stdin_token:
+                print("ERROR: Empty Telegram Bot Token on stdin.")
+                sys.exit(1)
+            configure_telegram(stdin_token, args.chat_id, test=True)
+        elif args.token and args.chat_id:
             configure_telegram(args.token, args.chat_id, test=True)
         elif getattr(args, "send", None) or action == "send":
             msg = getattr(args, "send", None) or getattr(args, "message", None)
@@ -8538,7 +9590,7 @@ def main():
             if not reload_gateway():
                 sys.exit(1)
         elif act == "logs":
-            tail_logs("gateway", follow=True)
+            subprocess.run(["docker", "logs", "-f", "--tail", "100", CADDY_CONTAINER])
     elif args.command == "audit":
         cmd_audit(getattr(args, "app", None), notify=getattr(args, "notify", False))
     elif args.command == "system":

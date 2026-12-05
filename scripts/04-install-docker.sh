@@ -23,7 +23,17 @@ if [[ "${CONTAINER_RUNTIME}" == "podman" ]]; then
 
     echo "==> [04] Installing Podman container runtime and Compose / Docker compatibility..."
     apt-get update -qq
-    apt-get install -y -qq podman podman-compose podman-docker uidmap dbus-user-session
+    apt-get install -y -qq podman podman-compose podman-docker uidmap dbus-user-session acl
+
+    # Apply CIS-aligned Podman container runtime defaults (parity with Docker daemon.json hardening)
+    mkdir -p /etc/containers/containers.conf.d
+    cat <<'EOF' > /etc/containers/containers.conf.d/99-lamo-hardening.conf
+[containers]
+no_new_privileges = true
+pids_limit = 256
+log_size_max = 10485760
+EOF
+    chmod 0644 /etc/containers/containers.conf.d/99-lamo-hardening.conf
 
     # Ensure system-wide podman socket is enabled (provides Docker-compatible API socket at /run/podman/podman.sock)
     systemctl daemon-reload

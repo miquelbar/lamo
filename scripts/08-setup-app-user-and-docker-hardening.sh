@@ -44,9 +44,13 @@ if id "app" >/dev/null 2>&1; then
 fi
 
 # 2. Directory structure and permissions
+if ! command -v setfacl >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq acl >/dev/null 2>&1 || true
+fi
 mkdir -p "${BOVER_HOME}"/{.ssh,shared,backups,.vault}
 chmod 750 "${BOVER_HOME}"
-chmod 700 "${BOVER_HOME}/.vault"
+chmod 700 "${BOVER_HOME}/.vault" "${BOVER_HOME}/backups"
 
 # 3. Grant admin sudo rights to act as bover without password
 cat <<EOF > /etc/sudoers.d/91-${ADMIN_USER}-as-bover
@@ -66,12 +70,16 @@ if [[ -f "${SCRIPT_DIR}/bover-helper.sh" ]]; then
     chown root:root /usr/local/bin/bover-helper
 fi
 
-# Allow bover daemon user to manage bover-app@ systemd units and scoped per-app users
-cat <<EOF > /etc/sudoers.d/92-${BOVER_USER}-privileges
-# Principle of least privilege: bover user manages app units and dedicated app users via bover-helper
-${BOVER_USER} ALL=(root) NOPASSWD: /bin/systemctl enable bover-app@*, /bin/systemctl disable bover-app@*, /bin/systemctl start bover-app@*, /bin/systemctl stop bover-app@*, /bin/systemctl restart bover-app@*, /bin/systemctl is-active bover-app@*, /bin/systemctl reload bover-app@*, /bin/systemctl is-enabled bover-app@*, /usr/local/bin/bover-helper
+# Allow bover daemon user ONLY to invoke the strictly scoped /usr/local/bin/bover-helper
+# (replaces wildcard /bin/systemctl bover-app@* rules that allowed option/unit-path injection)
+SUDOERS_TMP="$(mktemp /etc/sudoers.d/.92-bover.XXXXXX)"
+cat <<EOF > "${SUDOERS_TMP}"
+# Principle of least privilege: bover delegates app users, permissions, and bover-app@ units exclusively via bover-helper
+${BOVER_USER} ALL=(root) NOPASSWD: /usr/local/bin/bover-helper
 EOF
-chmod 0440 "/etc/sudoers.d/92-${BOVER_USER}-privileges"
+chmod 0440 "${SUDOERS_TMP}"
+visudo -cf "${SUDOERS_TMP}" >/dev/null
+mv -f "${SUDOERS_TMP}" "/etc/sudoers.d/92-${BOVER_USER}-privileges"
 
 # 4. Migrate or setup GitHub Deploy Keys into /opt/apps/.ssh/
 echo "==> [08] Setting up repository Deploy Keys for '${BOVER_USER}'..."
@@ -98,36 +106,47 @@ chmod 644 "${BOVER_HOME}/.ssh/id_deploy_"*.pub 2>/dev/null || true
 chown "${BOVER_USER}:${BOVER_USER}" "${BOVER_HOME}"
 chown -R "${BOVER_USER}:${BOVER_USER}" "${BOVER_HOME}/.ssh" "${BOVER_HOME}/shared" "${BOVER_HOME}/backups" "${BOVER_HOME}/.vault" 2>/dev/null || true
 
-# 5. Container Daemon Hardening (CIS Docker Benchmark & Podman compatibility)
+# 5. Container Daemon Hardening (atomic JSON merge preserves CIS keys like icc=false and nproc ulimit)
 if systemctl is-active docker >/dev/null 2>&1 || [[ -d /etc/docker ]] || command -v dockerd >/dev/null 2>&1; then
-    echo "==> [08] Applying Docker Daemon security hardening..."
+    echo "==> [08] Applying Docker Daemon security hardening (atomic merge)..."
     mkdir -p /etc/docker
-    TMP_DAEMON_JSON="/tmp/daemon.json.$$"
-    cat <<EOF > "${TMP_DAEMON_JSON}"
-{
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "${DOCKER_LOG_MAX_SIZE}",
-    "max-file": "${DOCKER_LOG_MAX_FILES}"
-  },
-  "no-new-privileges": true,
-  "live-restore": true,
-  "userland-proxy": false,
-  "default-ulimits": {
-    "nofile": {
-      "Name": "nofile",
-      "Hard": 64000,
-      "Soft": 64000
-    }
-  }
-}
-EOF
+    chmod 0700 /etc/docker
+    chown root:root /etc/docker
+    TMP_DAEMON_JSON="$(mktemp /etc/docker/.daemon.json.XXXXXX)"
+    python3 - /etc/docker/daemon.json "${TMP_DAEMON_JSON}" "${DOCKER_LOG_MAX_SIZE}" "${DOCKER_LOG_MAX_FILES}" <<'PYEOF'
+import json, os, sys
+src, dst, max_size, max_files = sys.argv[1:5]
+data = {}
+if os.path.exists(src):
+    try:
+        with open(src) as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+    except Exception:
+        pass
+data["log-driver"] = "json-file"
+data["log-opts"] = {"max-size": max_size, "max-file": max_files}
+data["no-new-privileges"] = True
+data["live-restore"] = True
+data["userland-proxy"] = False
+ulimits = data.get("default-ulimits")
+if not isinstance(ulimits, dict):
+    ulimits = {}
+ulimits["nofile"] = {"Name": "nofile", "Hard": 64000, "Soft": 64000}
+data["default-ulimits"] = ulimits
+with open(dst, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+    chmod 0600 "${TMP_DAEMON_JSON}"
+    chown root:root "${TMP_DAEMON_JSON}"
 
     if [[ -f /etc/docker/daemon.json ]] && cmp -s /etc/docker/daemon.json "${TMP_DAEMON_JSON}"; then
         rm -f "${TMP_DAEMON_JSON}"
         echo "==> [08] Docker Daemon hardening already applied (skipping service reload/restart)."
     else
-        mv "${TMP_DAEMON_JSON}" /etc/docker/daemon.json
+        mv -f "${TMP_DAEMON_JSON}" /etc/docker/daemon.json
         RUNNING_CONTAINERS="$(docker ps -q 2>/dev/null || true)"
         if [[ -n "${RUNNING_CONTAINERS}" ]]; then
             echo "==> [08] Running containers detected. Reloading Docker daemon configuration dynamically (zero downtime)..."
@@ -138,12 +157,20 @@ EOF
         fi
     fi
 elif systemctl is-active podman.socket >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
-    echo "==> [08] Ensuring Podman socket is active..."
+    echo "==> [08] Applying Podman container hardening and ensuring socket is active..."
+    mkdir -p /etc/containers/containers.conf.d
+    cat <<'EOF' > /etc/containers/containers.conf.d/99-lamo-hardening.conf
+[containers]
+no_new_privileges = true
+pids_limit = 256
+log_size_max = 10485760
+EOF
+    chmod 0644 /etc/containers/containers.conf.d/99-lamo-hardening.conf
     systemctl restart podman.socket 2>/dev/null || true
 fi
 
-# 5. Configure Git for bover user to trust managed app directories
-sudo -u "${BOVER_USER}" git config --global --add safe.directory "*" || true
+# Remove any legacy global safe.directory='*' wildcard (bover owns .git directly under strict isolation)
+sudo -u "${BOVER_USER}" git config --global --unset-all safe.directory 2>/dev/null || true
 
 # 6. Add convenience aliases to admin's .bashrc
 BASHRC="/home/${ADMIN_USER}/.bashrc"

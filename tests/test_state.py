@@ -313,6 +313,97 @@ class TestStateEngine(unittest.TestCase):
             mock_verify.assert_called_once()
             mock_update.assert_called_once()
 
+    def test_ssh_run_and_scp_upload_use_shell_false(self):
+        cfg = {
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "admin",
+            "SSH_PORT": "2245",
+        }
+        fake_res = unittest.mock.MagicMock(returncode=0, stdout="ok", stderr="")
+        with patch.object(state_mod.subprocess, "run", return_value=fake_res) as mock_run:
+            ok, out, _ = state_mod.ssh_run("echo $(whoami)", cfg)
+            self.assertTrue(ok)
+            self.assertEqual(out, "ok")
+            args, kwargs = mock_run.call_args
+            self.assertIsInstance(args[0], list)
+            self.assertFalse(kwargs.get("shell", False))
+            self.assertEqual(args[0][-1], "echo $(whoami)")
+
+        with patch.object(state_mod.subprocess, "run", return_value=fake_res) as mock_run:
+            ok = state_mod.scp_upload("/tmp/a.sh", "/tmp/dest/", cfg)
+            self.assertTrue(ok)
+            args, kwargs = mock_run.call_args
+            self.assertIsInstance(args[0], list)
+            self.assertFalse(kwargs.get("shell", False))
+
+    def test_execute_step_uses_private_randomized_staging_and_quotes_args(self):
+        script_file = self.scripts_dir / "11-setup-swap-and-memory.sh"
+        script_file.write_text("#!/bin/bash\necho ok\n")
+        step = {
+            "id": "step-swap",
+            "script": "11-setup-swap-and-memory.sh",
+            "args": ["SWAP_SIZE_GB"],
+            "bootstrap": False,
+            "depends_on": [],
+        }
+        cfg = {
+            "SERVER_IP": "192.0.2.10",
+            "ADMIN_USER": "admin",
+            "SSH_PORT": "2245",
+            "SWAP_SIZE_GB": "2; id",
+        }
+        seen_cmds = []
+
+        def fake_ssh(cmd, *a, **kw):
+            seen_cmds.append(cmd)
+            return True, "", ""
+
+        with patch.object(state_mod, "SCRIPTS_DIR", self.scripts_dir), \
+             patch.object(state_mod, "ssh_run", side_effect=fake_ssh), \
+             patch.object(state_mod, "scp_upload", return_value=True) as mock_scp, \
+             patch.object(state_mod, "update_remote_state"):
+            ok = state_mod.execute_step(step, cfg, force=True, remote_state={}, verify=False)
+            self.assertTrue(ok)
+            self.assertTrue(any("mkdir -m 0700 -- /tmp/lamo-provision-" in c for c in seen_cmds))
+            self.assertFalse(any("/tmp/provision-scripts" in c for c in seen_cmds))
+            self.assertTrue(any("'2; id'" in c for c in seen_cmds))
+            self.assertIn("/tmp/lamo-provision-", mock_scp.call_args[0][1])
+
+    def test_probe_external_https_blocks_ssrf_targets_and_unsafe_redirects(self):
+        for bad_host in ("127.0.0.1", "169.254.169.254", "example.com:8080", "user@example.com", "localhost"):
+            res = state_mod.probe_external_https(bad_host, "/")
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["error"])
+
+        handler = state_mod._SameHostHTTPSRedirectHandler("app.example.com")
+        req = state_mod.urllib.request.Request("https://app.example.com/")
+        # Cross-host redirect blocked
+        with self.assertRaises(state_mod.urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://127.0.0.1/secret")
+        # HTTPS->HTTP downgrade blocked
+        with self.assertRaises(state_mod.urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://app.example.com/")
+
+    def test_remote_e2e_probe_has_no_shell_true_and_supports_podman(self):
+        self.assertNotIn("shell=True", state_mod._REMOTE_E2E_PROBE)
+        self.assertIn("VALID_SLOTS", state_mod._REMOTE_E2E_PROBE)
+        podman_report = {
+            "services": {
+                "docker_installed": False,
+                "docker_active": False,
+                "podman_installed": True,
+                "podman_active": True,
+            },
+            "podman_hardening": {"caddy_running": True, "containers_conf_hardened": True},
+            "container_dns": {"ok": True, "image": "docker.io/library/alpine:latest", "error": ""},
+            "apps": [],
+        }
+        passed, checks = state_mod.evaluate_e2e_report(podman_report)
+        self.assertTrue(passed)
+        names = {c["name"] for c in checks}
+        self.assertIn("podman.socket", names)
+        self.assertIn("Podman containers.conf hardening", names)
+
 
 if __name__ == "__main__":
     unittest.main()

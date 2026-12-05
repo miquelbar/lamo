@@ -43,6 +43,19 @@ if [[ "${ACTION}" == "systemctl" ]]; then
     exec /bin/systemctl "${VERB}" -- "bover-app@${APP_NAME}.service"
 fi
 
+# Read only the authorization metadata from the root-owned credential directory.
+if [[ "${ACTION}" == "gateway-acl" ]]; then
+    [[ "$#" -eq 1 ]] || exit 1
+    acl="/var/lib/bover/credentials/gateway/.acl.json"
+    [[ ! -L "${acl}" ]] || exit 1
+    if [[ -f "${acl}" ]]; then
+        exec /bin/cat -- "${acl}"
+    fi
+    [[ ! -e "${acl}" ]] || exit 1
+    printf '{}\n'
+    exit 0
+fi
+
 APP_NAME="${ARG2}"
 validate_app_name "${APP_NAME}"
 APP_DIR="/opt/apps/${APP_NAME}"

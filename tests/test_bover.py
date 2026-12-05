@@ -193,6 +193,22 @@ class TestBoverCaddyGeneration(unittest.TestCase):
         self.assertNotIn("*.example.com", disabled)
         self.assertIn("import tls-security", disabled)
 
+    def test_unprivileged_gateway_acl_uses_scoped_helper_and_enforces_denials(self):
+        with patch.object(Path, "read_text", side_effect=PermissionError), \
+             patch.object(bover_mod, "run_cmd", return_value='{"shared-dns": ["demo"]}') as helper:
+            bover_mod.verify_gateway_secret_scope("demo", "shared-dns")
+            helper.assert_called_once_with(
+                ["sudo", "-n", "/usr/local/bin/bover-helper", "gateway-acl"], capture=True,
+            )
+            with self.assertRaisesRegex(ValueError, "not authorized"):
+                bover_mod.verify_gateway_secret_scope("other", "shared-dns")
+            helper.return_value = '{"shared-dns": null}'
+            with self.assertRaisesRegex(ValueError, "not authorized"):
+                bover_mod.verify_gateway_secret_scope("demo", "shared-dns")
+            helper.side_effect = subprocess.CalledProcessError(1, ["bover-helper"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                bover_mod.verify_gateway_secret_scope("demo", "demo-dns")
+
     def test_wildcard_tls_rejects_unsupported_provider_or_path(self):
         tls = {"wildcard": True, "provider": "cloudflare", "secret": "demo-dns"}
         for invalid in (
@@ -732,6 +748,62 @@ class TestBoverVaultAndIsolation(unittest.TestCase):
             state = bover_mod.load_app_state("resumetest")
             self.assertEqual(state["active_slot"], "green")
             self.assertEqual(state["commit"], "abc1234")
+
+    def test_failed_traffic_switch_alerts_once_and_resumes_same_deployment(self):
+        app_dir = self.apps_dir / "demo"
+        app_dir.mkdir()
+        (app_dir / "app.json").write_text(json.dumps({
+            "name": "demo", "domain": "demo.example.com", "port": 3000,
+        }))
+        conf_dir = self.apps_dir / "conf.d"
+        conf_dir.mkdir()
+        caddy_file = conf_dir / "demo.caddy"
+        caddy_file.write_text("existing green route")
+
+        with patch.object(bover_mod, "APPS_DIR", self.apps_dir), \
+             patch.object(bover_mod, "DB_PATH", self.apps_dir / "deploy.db"), \
+             patch.object(bover_mod, "CONF_DIR", conf_dir), \
+             patch.object(bover_mod, "DRAIN_SECONDS", 0), \
+             patch.object(bover_mod, "get_or_create_app_user", return_value=("app_demo", 2001)), \
+             patch.object(bover_mod, "run_healthcheck", return_value=True), \
+             patch.object(bover_mod, "enable_app_systemd"), \
+             patch.object(bover_mod, "reconcile_app_permissions"), \
+             patch.object(bover_mod, "prune_app_versions"), \
+             patch.object(bover_mod, "refresh_docker_cache"), \
+             patch.object(bover_mod, "run_cmd", return_value="node"), \
+             patch.object(bover_mod, "send_telegram", return_value=True) as telegram:
+            bover_mod.save_app_state("demo", {"active_slot": "green", "commit": "1111111"})
+            deploy_id = bover_mod.record_deployment_start(
+                "demo", "2222222", "", "blue", "autodeploy", "demo.example.com",
+            )
+            bover_mod.save_deploy_journal("demo", {
+                "phase": "switch_traffic", "triggered_by": "autodeploy", "commit": "2222222",
+                "current_slot": "green", "target_slot": "blue", "deploy_id": deploy_id,
+            })
+            with patch.object(bover_mod, "generate_caddy_rule", side_effect=PermissionError("ACL")):
+                self.assertFalse(bover_mod.deploy_app("demo", resume=True))
+
+            with patch.object(bover_mod, "reload_caddy", side_effect=RuntimeError("reload rejected")) as reload:
+                self.assertFalse(bover_mod.deploy_app("demo", resume=True))
+                reload.assert_called_once_with(strict=True)
+
+            telegram.assert_called_once()
+            self.assertIn("Falló el cambio de tráfico en Caddy", telegram.call_args.args[0])
+            self.assertIn("green", telegram.call_args.args[0])
+            self.assertEqual(caddy_file.read_text(), "existing green route")
+            self.assertEqual(bover_mod.load_app_state("demo")["commit"], "1111111")
+            self.assertEqual(bover_mod.load_deploy_journal("demo")["deploy_id"], deploy_id)
+            with bover_mod.get_db() as conn:
+                self.assertEqual(conn.execute("SELECT id, status FROM deployments").fetchall(), [(deploy_id, "FAILED")])
+
+            with patch.object(bover_mod, "reload_caddy"):
+                self.assertTrue(bover_mod.deploy_app("demo", resume=True))
+            self.assertIn("DESPLIEGUE EXITOSO", telegram.call_args.args[0])
+            self.assertEqual(telegram.call_count, 2)
+            self.assertEqual(bover_mod.load_app_state("demo")["commit"], "2222222")
+            self.assertIsNone(bover_mod.load_deploy_journal("demo"))
+            with bover_mod.get_db() as conn:
+                self.assertEqual(conn.execute("SELECT id, status FROM deployments").fetchall(), [(deploy_id, "SUCCESS")])
 
     def test_sqlite_database_integrity_inspection(self):
         # 1. Test healthy database

@@ -1154,7 +1154,7 @@ networks:
     print("==> Gateway is active on ports 80/443 and systemd services are enabled.")
 
 
-def reload_caddy():
+def reload_caddy(*, strict=False):
     """Gracefully reload Caddy configuration with 0 downtime."""
     try:
         ps = run_cmd(f"docker ps --filter name={CADDY_CONTAINER} -q", capture=True)
@@ -1165,6 +1165,8 @@ def reload_caddy():
         run_cmd(f"docker exec {CADDY_CONTAINER} caddy reload --config /etc/caddy/Caddyfile", capture=True)
         print("==> Caddy reloaded successfully (0 ms downtime).")
     except Exception as e:
+        if strict:
+            raise
         print(f"Error reloading Caddy: {e}")
 
 
@@ -1344,20 +1346,27 @@ def verify_gateway_secret_scope(app_name: str, secret_name: str) -> None:
     if not isinstance(secret_name, str) or not SECRET_NAME.fullmatch(secret_name):
         raise ValueError("Invalid gateway secret name")
     acl_path = MANAGED_SECRET_STORE / "gateway" / ".acl.json"
-    if acl_path.is_file() and not acl_path.is_symlink():
-        try:
-            acl = json.loads(acl_path.read_text())
-            if isinstance(acl, dict) and secret_name in acl:
-                allowed = acl[secret_name]
-                if isinstance(allowed, list) and app_name not in allowed:
-                    raise ValueError(
-                        f"Gateway secret '{secret_name}' is not authorized for application '{app_name}'"
-                    )
-                return
-        except ValueError:
+    try:
+        if acl_path.is_symlink():
+            raise ValueError("Invalid gateway authorization file")
+        raw_acl = acl_path.read_text()
+    except FileNotFoundError:
+        raw_acl = "{}"
+    except PermissionError:
+        if MANAGED_SECRET_STORE != Path("/var/lib/bover/credentials"):
             raise
-        except Exception:
-            pass
+        raw_acl = run_cmd(["sudo", "-n", "/usr/local/bin/bover-helper", "gateway-acl"], capture=True)
+
+    acl = json.loads(raw_acl)
+    if not isinstance(acl, dict):
+        raise ValueError("Invalid gateway authorization file")
+    if secret_name in acl:
+        allowed = acl[secret_name]
+        if not isinstance(allowed, list) or app_name not in allowed:
+            raise ValueError(
+                f"Gateway secret '{secret_name}' is not authorized for application '{app_name}'"
+            )
+        return
     # Legacy fallback (no ACL entry yet): prevent appA from selecting another existing appB's '<appB>-*' secret
     if APPS_DIR.exists():
         for sibling in APPS_DIR.iterdir():
@@ -2750,25 +2759,37 @@ networks:
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("switch_traffic"):
             print(f"==> Routing traffic in Caddy to '{target_container}:{port}'...")
-            CONF_DIR.mkdir(parents=True, exist_ok=True)
-            caddy_file = CONF_DIR / f"{name}.caddy"
-            prev_caddy = caddy_file.read_bytes() if caddy_file.exists() else None
-            redirects = cfg.get("redirects") or cfg.get("redirect")
-            new_rule = generate_caddy_rule(
-                name, domain, port, target_container, redirects=redirects,
-                access_log_skip_paths=cfg.get("access_log_skip_paths"),
-                cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
-                preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
-                wildcard_tls=cfg.get("wildcard_tls"),
-            )
             try:
+                if phase == "switch_traffic" and not run_healthcheck(
+                    target_container, port, health_path, timeout=health_timeout,
+                ):
+                    raise RuntimeError("The target container failed its health check before resuming the switch")
+                CONF_DIR.mkdir(parents=True, exist_ok=True)
+                caddy_file = CONF_DIR / f"{name}.caddy"
+                prev_caddy = caddy_file.read_bytes() if caddy_file.exists() else None
+                new_rule = generate_caddy_rule(
+                    name, domain, port, target_container, redirects=cfg.get("redirects") or cfg.get("redirect"),
+                    access_log_skip_paths=cfg.get("access_log_skip_paths"),
+                    cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
+                    preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
+                    wildcard_tls=cfg.get("wildcard_tls"),
+                )
                 _atomic_write_text(caddy_file, new_rule, mode=0o644)
-                reload_caddy()
-            except Exception:
-                if prev_caddy is None:
-                    caddy_file.unlink(missing_ok=True)
-                else:
-                    caddy_file.write_bytes(prev_caddy)
+                try:
+                    reload_caddy(strict=True)
+                except Exception:
+                    if prev_caddy is None:
+                        caddy_file.unlink(missing_ok=True)
+                    else:
+                        caddy_file.write_bytes(prev_caddy)
+                    raise
+            except Exception as exc:
+                print(f"[DEPLOYMENT FAILED] Could not switch traffic for '{name}': {exc}", file=sys.stderr)
+                error = "No se pudo activar la nueva ruta en Caddy. Bover volverá a intentarlo."
+                record_deployment_finish(deploy_id, "FAILED", error_message=error)
+                notify_deploy_failed(name, target_slot, current_slot, commit, error, triggered_by, phase="switch_traffic")
+                if triggered_by == "autodeploy":
+                    return False
                 raise
 
             # Save state immediately after traffic switch (before connection drain sleep)
@@ -3814,6 +3835,7 @@ def notify_deploy_failed(app, target_slot, live_slot, commit, error, triggered_b
     subtitle = {
         "git_sync": "Falló la preparación del repositorio antes de construir el despliegue",
         "build": "Falló la construcción o el arranque del nuevo contenedor",
+        "switch_traffic": "Falló el cambio de tráfico en Caddy",
     }.get(phase, "Healthcheck fallido · Rollback automático")
     traffic_status = (
         "El tráfico continúa en el slot activo."

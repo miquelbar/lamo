@@ -71,13 +71,13 @@ PY
 
 sync_checkout
 test "$(git_as_bover -C "$app" rev-parse HEAD)" = "$expected"
-test "$(stat -c %a "$object_bucket")" = 2775
+test "$(stat -c %a "$object_bucket")" = 750
 
 # Older checkouts can also leave this in-place file writable only by the app user.
 commit "Another update"
 chmod 0644 "$app/.git/FETCH_HEAD"
 sync_checkout
-test "$(stat -c %a "$app/.git/FETCH_HEAD")" = 664
+test "$(stat -c %a "$app/.git/FETCH_HEAD")" = 640
 test "$(stat -c %a "$app/data")" = 700
 test "$(stat -c %a /opt/apps/outside)" = 755
 # Reproduce the next pull after a deployment reconciles ownership of tracked sources.
@@ -90,7 +90,7 @@ chown app_demo:bover "$app/scratch"
 chmod 0700 "$app/scratch"
 sync_checkout
 test "$(cat "$app/web/src/view.txt")" = new-source
-test "$(stat -c %a "$app/web/src")" = 2775
+test "$(stat -c %a "$app/web/src")" = 750
 test "$(stat -c %a "$app/scratch")" = 700
 test "$(stat -c %a "$app/data")" = 700
 echo "Git permission recovery verified."

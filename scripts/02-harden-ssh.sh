@@ -65,6 +65,7 @@ MaxAuthTries 3
 ClientAliveInterval 300
 ClientAliveCountMax 2
 X11Forwarding no
+PermitUserRC no
 
 # Detailed authentication audit logging (logs public key fingerprints and IPs)
 LogLevel VERBOSE
@@ -80,26 +81,43 @@ fi
 echo "==> [02] Installing smart SSH intrusion detection alert hook..."
 cat <<'EOF' > /usr/local/bin/bover-ssh-alert
 #!/usr/bin/env bash
-# Managed by provisioning scripts - Smart SSH Intrusion Alert Hook
+# Managed by provisioning scripts - Smart SSH Intrusion Alert Hook (invoked via pam_exec as root)
 set -u
 
-USER_NAME="${USER:-unknown}"
-CLIENT_IP=$(echo "${SSH_CONNECTION:-}" | awk '{print $1}')
-CLIENT_PORT=$(echo "${SSH_CONNECTION:-}" | awk '{print $2}')
-HOSTNAME=$(hostname 2>/dev/null || echo "server")
+# When invoked via pam_exec, only alert on session open (not close_session)
+if [ -n "${PAM_TYPE:-}" ] && [ "${PAM_TYPE}" != "open_session" ]; then
+    exit 0
+fi
 
-# If auth info is exposed by sshd, verify against authorized_keys
+USER_NAME="${PAM_USER:-${USER:-unknown}}"
+CLIENT_IP="${PAM_RHOST:-$(echo "${SSH_CONNECTION:-}" | awk '{print $1}')}"
+CLIENT_PORT="$(echo "${SSH_CONNECTION:-}" | awk '{print $2}')"
+HOSTNAME="$(hostname 2>/dev/null || echo "server")"
+
+# Verify exposed auth key strictly against non-comment lines in authorized_keys
 FP=""
-USER_KEYS="/home/${USER_NAME}/.ssh/authorized_keys"
+USER_HOME="$(getent passwd "${USER_NAME}" 2>/dev/null | cut -d: -f6 || true)"
+USER_KEYS="${USER_HOME:-/home/${USER_NAME}}/.ssh/authorized_keys"
 TRUSTED=false
 
 if [ -n "${SSH_USER_AUTH:-}" ] && [ -f "${SSH_USER_AUTH}" ]; then
-    KEY_BLOB=$(awk '/^publickey / {print $3}' "${SSH_USER_AUTH}" 2>/dev/null | head -n1 || true)
-    if [ -n "${KEY_BLOB}" ] && [ -f "${USER_KEYS}" ] && grep -Fq "${KEY_BLOB}" "${USER_KEYS}" 2>/dev/null; then
-        TRUSTED=true
-        FP="verified-key"
-    else
-        FP=$(sed 's/^publickey //' "${SSH_USER_AUTH}" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)
+    KEY_BLOB="$(awk '/^publickey / {print $3; exit}' "${SSH_USER_AUTH}" 2>/dev/null || true)"
+    if [ -n "${KEY_BLOB}" ] && [ -f "${USER_KEYS}" ]; then
+        if awk -v kb="${KEY_BLOB}" '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == kb) { found = 1; exit 0 }
+                }
+            }
+            END { exit(found ? 0 : 1) }
+        ' "${USER_KEYS}" 2>/dev/null; then
+            TRUSTED=true
+            FP="verified-key"
+        fi
+    fi
+    if [ "${TRUSTED}" = "false" ]; then
+        FP="$(sed 's/^publickey //' "${SSH_USER_AUTH}" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
     fi
 fi
 
@@ -111,7 +129,7 @@ if [ "${TRUSTED}" = "false" ] && [ -n "${FP}" ] && [ -f "${USER_KEYS}" ]; then
             case "${line}" in
                 \#*) ;; # skip comment
                 *)
-                    line_fp=$(echo "${line}" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)
+                    line_fp="$(echo "${line}" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
                     if [ -n "${line_fp}" ] && [ "${line_fp}" = "${FP}" ]; then
                         TRUSTED=true
                         break
@@ -125,19 +143,18 @@ fi
 # Log the event locally for systemd journal audit trail
 logger -p authpriv.notice -t "ssh-auth-check" "user=${USER_NAME} ip=${CLIENT_IP} fp=${FP} trusted=${TRUSTED}"
 
-# Decision Logic:
-# If the connection matches an authorized SSH key -> SILENT (it is YOU!)
+# If the connection matches an authorized SSH key -> SILENT
 if [ "${TRUSTED}" = "true" ]; then
     exit 0
 fi
 
-# If the connection does NOT match the authorized SSH key -> ALERT!
+# If the connection does NOT match an authorized SSH key -> ALERT!
 ALERT_MSG="🛡️ <b>ES BOVER · ALERTA DE SEGURIDAD</b>
 <i>Intrusión SSH no autorizada detectada</i>
 
 🖥️  <b>Nodo:</b> <code>${HOSTNAME}</code>
 👤 <b>Usuario:</b> <code>${USER_NAME}</code>
-🌐 <b>IP Origen:</b> <code>${CLIENT_IP}:${CLIENT_PORT}</code>
+🌐 <b>IP Origen:</b> <code>${CLIENT_IP}:${CLIENT_PORT:-0}</code>
 🔑 <b>Huella SSH:</b> <code>${FP:-desconocida}</code>
 ⏱️ <b>Fecha:</b> <code>$(date '+%Y-%m-%d %H:%M:%S %Z')</code>
 
@@ -146,22 +163,23 @@ ALERT_MSG="🛡️ <b>ES BOVER · ALERTA DE SEGURIDAD</b>
 <i>Es Bover Guardian :: Security Engine</i>"
 
 if [ -x /usr/local/bin/bover ]; then
-    sudo -u bover /usr/local/bin/bover telegram --send "${ALERT_MSG}" >/dev/null 2>&1 || true
+    if [ "$(id -u)" -eq 0 ]; then
+        runuser -u bover -- /usr/local/bin/bover telegram --send "${ALERT_MSG}" >/dev/null 2>&1 || true
+    else
+        sudo -n -u bover /usr/local/bin/bover telegram --send "${ALERT_MSG}" >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 chmod 0755 /usr/local/bin/bover-ssh-alert
 chown root:root /usr/local/bin/bover-ssh-alert
 
-# 4. Configure /etc/ssh/sshrc to trigger the alert script in the background
-echo "==> [02] Configuring /etc/ssh/sshrc trigger..."
-cat <<'EOF' > /etc/ssh/sshrc
-#!/bin/sh
-if [ -x /usr/local/bin/bover-ssh-alert ]; then
-    /usr/local/bin/bover-ssh-alert "$@" </dev/null >/dev/null 2>&1 &
+# 4. Trigger alert via PAM (/etc/pam.d/sshd) so ssh -N port forwarding and non-admin logins cannot bypass it
+echo "==> [02] Configuring /etc/pam.d/sshd pam_exec trigger..."
+if [[ -f /etc/pam.d/sshd ]] && ! grep -q "/usr/local/bin/bover-ssh-alert" /etc/pam.d/sshd; then
+    echo "session optional pam_exec.so seteuid /usr/local/bin/bover-ssh-alert" >> /etc/pam.d/sshd
 fi
-EOF
-chmod 0755 /etc/ssh/sshrc
-chown root:root /etc/ssh/sshrc
+# Remove legacy /etc/ssh/sshrc hook (bypassable by ssh -N and ~/.ssh/rc) to avoid duplicate triggers
+rm -f /etc/ssh/sshrc
 
 # 5. Test sshd configuration syntax before restarting
 echo "==> [02] Verifying sshd configuration syntax..."

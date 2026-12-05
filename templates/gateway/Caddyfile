@@ -4,6 +4,9 @@
 	servers {
 		protocols h1 h2 h3
 		strict_sni_host
+		# Only trust X-Forwarded-* headers from loopback/Docker gateway;
+		# per-app Cloudflare CIDRs are explicitly matched in conf.d/*.caddy.
+		trusted_proxies static private_ranges
 	}
 
 	# Structured JSON logging

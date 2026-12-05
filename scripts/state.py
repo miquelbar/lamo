@@ -11,9 +11,13 @@ import re
 import json
 import time
 import shlex
+import socket
+import secrets
 import hashlib
 import argparse
+import ipaddress
 import subprocess
+import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -206,44 +210,78 @@ def calculate_local_hash(step):
     return hasher.hexdigest()[:12]
 
 
-def _ssh_identity_opts(cfg):
-    """Build optional -i flag string when SSH_KEY points to an existing local private key."""
+def _ensure_ssh_mux_dir():
+    """Create and verify private (0700, current-UID-owned) SSH multiplexing directory."""
+    mux_path = Path(SSH_MUX_DIR)
+    mux_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        st = os.lstat(mux_path)
+        if not os.path.isdir(mux_path) or os.path.islink(mux_path) or st.st_uid != os.getuid():
+            raise RuntimeError(f"Unsafe SSH mux directory ownership/type: {mux_path}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.chmod(mux_path, 0o700)
+    except OSError:
+        pass
+    return str(mux_path)
+
+
+def _ssh_identity_args(cfg):
+    """Build optional argv list ['-i', path, '-o', 'IdentitiesOnly=yes'] for SSH/SCP."""
     key_spec = cfg.get("SSH_KEY")
     if not key_spec:
-        return ""
+        return []
     expanded = os.path.expandvars(os.path.expanduser(str(key_spec).strip()))
     p = Path(expanded)
     if p.suffix == ".pub":
         p = p.with_suffix("")
     if p.exists():
-        return f"-i {shlex.quote(str(p))} -o IdentitiesOnly=yes "
-    return ""
+        return ["-i", str(p), "-o", "IdentitiesOnly=yes"]
+    return []
+
+
+def _ssh_identity_opts(cfg):
+    """Build optional -i flag string when SSH_KEY points to an existing local private key."""
+    args = _ssh_identity_args(cfg)
+    if not args:
+        return ""
+    return " ".join(shlex.quote(a) for a in args) + " "
 
 
 def ssh_run(cmd, cfg, bootstrap=False, capture=True, input_str=None):
-    """Execute command over SSH with connection multiplexing and automatic bootstrap/hardened fallback."""
-    Path(SSH_MUX_DIR).mkdir(parents=True, exist_ok=True)
-    id_opts = _ssh_identity_opts(cfg)
-    mux_opts = (
-        f"-o ControlMaster=auto -o ControlPath={SSH_MUX_DIR}/%C -o ControlPersist=10m "
-        f"-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
-    )
-    cmd_arg = cmd if input_str is not None else json.dumps(cmd)
+    """Execute command over SSH with connection multiplexing (shell=False) and bootstrap fallback."""
+    mux_dir = _ensure_ssh_mux_dir()
+    id_args = _ssh_identity_args(cfg)
+    mux_args = [
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={mux_dir}/%C",
+        "-o", "ControlPersist=10m",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "LogLevel=ERROR",
+    ]
 
     # Always prefer hardened port first (instant Connection Refused if not hardened yet),
     # then fallback to bootstrap port if bootstrap=True or hardened port is unreachable.
-    ports_to_try = [(cfg['ADMIN_USER'], cfg['SSH_PORT'], False)]
-    if bootstrap or (cfg.get('BOOTSTRAP_PORT') and cfg.get('BOOTSTRAP_USER')):
-        boot_pair = (cfg['BOOTSTRAP_USER'], cfg['BOOTSTRAP_PORT'], True)
+    ports_to_try = [(str(cfg["ADMIN_USER"]), str(cfg["SSH_PORT"]), False)]
+    if bootstrap or (cfg.get("BOOTSTRAP_PORT") and cfg.get("BOOTSTRAP_USER")):
+        boot_pair = (str(cfg["BOOTSTRAP_USER"]), str(cfg["BOOTSTRAP_PORT"]), True)
         if boot_pair[:2] != ports_to_try[0][:2]:
             ports_to_try.append(boot_pair)
 
     res = None
     for target_user, target_port, _is_boot in ports_to_try:
-        ssh_cmd = f"ssh {mux_opts} {id_opts}-p {target_port} {target_user}@{cfg['SERVER_IP']} {cmd_arg}"
+        ssh_argv = [
+            "ssh",
+            *mux_args,
+            *id_args,
+            "-p", target_port,
+            f"{target_user}@{cfg['SERVER_IP']}",
+            cmd,
+        ]
         res = subprocess.run(
-            ssh_cmd,
-            shell=True,
+            ssh_argv,
+            shell=False,
             input=input_str,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
@@ -258,24 +296,31 @@ def ssh_run(cmd, cfg, bootstrap=False, capture=True, input_str=None):
 
 
 def scp_upload(local_path, remote_path, cfg, bootstrap=False):
-    """Upload file via SCP with automatic fallback between hardened and bootstrap credentials."""
-    Path(SSH_MUX_DIR).mkdir(parents=True, exist_ok=True)
-    id_opts = _ssh_identity_opts(cfg)
-    mux_opts = (
-        f"-o ControlMaster=auto -o ControlPath={SSH_MUX_DIR}/%C -o ControlPersist=10m "
-        f"-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
-    )
-    is_dir = "-r" if Path(local_path).is_dir() else ""
+    """Upload file via SCP (shell=False) with automatic fallback between hardened and bootstrap credentials."""
+    mux_dir = _ensure_ssh_mux_dir()
+    id_args = _ssh_identity_args(cfg)
+    mux_args = [
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={mux_dir}/%C",
+        "-o", "ControlPersist=10m",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "LogLevel=ERROR",
+    ]
 
-    ports_to_try = [(cfg['ADMIN_USER'], cfg['SSH_PORT'], False)]
-    if bootstrap or (cfg.get('BOOTSTRAP_PORT') and cfg.get('BOOTSTRAP_USER')):
-        boot_pair = (cfg['BOOTSTRAP_USER'], cfg['BOOTSTRAP_PORT'], True)
+    ports_to_try = [(str(cfg["ADMIN_USER"]), str(cfg["SSH_PORT"]), False)]
+    if bootstrap or (cfg.get("BOOTSTRAP_PORT") and cfg.get("BOOTSTRAP_USER")):
+        boot_pair = (str(cfg["BOOTSTRAP_USER"]), str(cfg["BOOTSTRAP_PORT"]), True)
         if boot_pair[:2] != ports_to_try[0][:2]:
             ports_to_try.append(boot_pair)
 
     for target_user, target_port, _is_boot in ports_to_try:
-        scp_cmd = f"scp {mux_opts} {id_opts}-P {target_port} {is_dir} {local_path} {target_user}@{cfg['SERVER_IP']}:{remote_path}"
-        res = subprocess.run(scp_cmd, shell=True)
+        scp_argv = ["scp", *mux_args, *id_args, "-P", target_port]
+        if Path(local_path).is_dir():
+            scp_argv.append("-r")
+        scp_argv.extend(["--", str(local_path), f"{target_user}@{cfg['SERVER_IP']}:{remote_path}"])
+        res = subprocess.run(scp_argv, shell=False)
         if res.returncode == 0:
             return True
 
@@ -284,73 +329,86 @@ def scp_upload(local_path, remote_path, cfg, bootstrap=False):
 
 def fetch_remote_state(cfg):
     """Fetch remote /etc/node-state.json (with legacy fallback), merging auto-detected facts for missing steps."""
-    admin_user = cfg.get("ADMIN_USER", "admin")
-    probe_code = f"""
-import json, os, subprocess, glob
+    admin_user = str(cfg.get("ADMIN_USER", "admin"))
+    probe_code = r"""
+import json, os, sys, subprocess, glob
 
-state_file = '{STATE_FILE_REMOTE}'
-data = {{}}
-candidates = ['{STATE_FILE_REMOTE}']
-for sf in candidates:
-    if os.path.exists(sf):
-        try:
-            with open(sf) as f:
-                data.update(json.load(f))
-        except Exception:
-            pass
+state_file = sys.argv[1]
+admin_user = sys.argv[2]
+data = {}
+if os.path.exists(state_file):
+    try:
+        with open(state_file) as f:
+            data.update(json.load(f))
+    except Exception:
+        pass
 
-def run(c):
-    r = subprocess.run(c, shell=True, stdout=subprocess.PIPE, text=True)
-    return r.stdout.strip() if r.returncode == 0 else ''
+def run(argv):
+    try:
+        r = subprocess.run(argv, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ''
+    except Exception:
+        return ''
 
 changed = False
+home_dir = os.path.join('/home', os.path.basename(admin_user))
 
-if 'step-user' not in data and os.path.exists('/home/{admin_user}'):
-    data['step-user'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-user' not in data and os.path.exists(home_dir):
+    data['step-user'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
 if 'step-ssh' not in data and os.path.exists('/etc/ssh/sshd_config.d/99-hardening.conf'):
-    data['step-ssh'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+    data['step-ssh'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-system' not in data and run('systemctl is-active fail2ban') == 'active':
-    data['step-system'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-system' not in data and run(['systemctl', 'is-active', 'fail2ban']) == 'active':
+    data['step-system'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-docker' not in data and (run('docker --version') or run('podman --version')):
-    data['step-docker'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-docker' not in data and (run(['docker', '--version']) or run(['podman', '--version'])):
+    data['step-docker'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-keys' not in data and (os.path.exists('/home/{admin_user}/.ssh/config') or glob.glob('/opt/apps/.ssh/id_deploy_*') or glob.glob('/home/{admin_user}/.ssh/id_deploy_*')):
-    data['step-keys'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-keys' not in data and (
+    os.path.exists(os.path.join(home_dir, '.ssh', 'config'))
+    or glob.glob('/opt/apps/.ssh/id_deploy_*')
+    or glob.glob(os.path.join(home_dir, '.ssh', 'id_deploy_*'))
+):
+    data['step-keys'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
 if 'step-prompt' not in data and os.path.exists('/etc/update-motd.d/10-sysinfo'):
-    data['step-prompt'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+    data['step-prompt'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-tmux' not in data and os.path.exists('/home/{admin_user}/.tmux.conf'):
-    data['step-tmux'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-tmux' not in data and os.path.exists(os.path.join(home_dir, '.tmux.conf')):
+    data['step-tmux'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-app-user' not in data and (os.path.exists('/opt/apps') and (os.path.exists('/etc/sudoers.d/91-{admin_user}-as-bover') or os.path.exists('/etc/sudoers.d/91-{admin_user}-as-app'))):
-    data['step-app-user'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-app-user' not in data and (
+    os.path.exists('/opt/apps')
+    and (
+        os.path.exists(f'/etc/sudoers.d/91-{os.path.basename(admin_user)}-as-bover')
+        or os.path.exists(f'/etc/sudoers.d/91-{os.path.basename(admin_user)}-as-app')
+    )
+):
+    data['step-app-user'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
 if 'step-cis' not in data and os.path.exists('/etc/modprobe.d/cis-blacklist.conf'):
-    data['step-cis'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+    data['step-cis'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-swap' not in data and (os.path.exists('/swapfile') and 'swap' in run('swapon --show')):
-    data['step-swap'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-swap' not in data and (os.path.exists('/swapfile') and 'swap' in run(['swapon', '--show'])):
+    data['step-swap'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
 if 'step-gateway' not in data and (os.path.exists('/usr/local/bin/bover') and os.path.exists('/opt/apps/gateway/docker-compose.yml')):
-    data['step-gateway'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+    data['step-gateway'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
-if 'step-crowdsec' not in data and run('systemctl is-active crowdsec') == 'active' and run('systemctl is-active crowdsec-firewall-bouncer') == 'active':
-    data['step-crowdsec'] = {{'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}}
+if 'step-crowdsec' not in data and run(['systemctl', 'is-active', 'crowdsec']) == 'active' and run(['systemctl', 'is-active', 'crowdsec-firewall-bouncer']) == 'active':
+    data['step-crowdsec'] = {'status': 'COMPLETED', 'detected': True, 'executed_at': 'detected'}
     changed = True
 
 if changed:
@@ -363,7 +421,8 @@ if changed:
 print(json.dumps(data))
 """
 
-    ok, out, _ = ssh_run("sudo python3 -", cfg, bootstrap=False, capture=True, input_str=probe_code)
+    remote_cmd = f"sudo python3 - {shlex.quote(STATE_FILE_REMOTE)} {shlex.quote(admin_user)}"
+    ok, out, _ = ssh_run(remote_cmd, cfg, bootstrap=False, capture=True, input_str=probe_code)
     if not ok or not out:
         return {}
     try:
@@ -375,12 +434,19 @@ print(json.dumps(data))
 def update_remote_state(step_id, script_hash, cfg, step_args=None):
     """Record completed step, hash, and effective args into /etc/node-state.json on server."""
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-    args_json = json.dumps(step_args) if step_args is not None else "None"
-    update_code = f"""
-import json, os
+    payload = json.dumps({
+        "state_file": STATE_FILE_REMOTE,
+        "step_id": step_id,
+        "hash": script_hash,
+        "executed_at": now_str,
+        "step_args": step_args,
+    })
+    update_code = r"""
+import json, os, sys
 
-state_file = '{STATE_FILE_REMOTE}'
-data = {{}}
+p = json.loads(sys.argv[1])
+state_file = p['state_file']
+data = {}
 if os.path.exists(state_file):
     try:
         with open(state_file) as f:
@@ -388,20 +454,22 @@ if os.path.exists(state_file):
     except Exception:
         pass
 
-record = {{
+record = {
     'status': 'COMPLETED',
-    'hash': '{script_hash}',
-    'executed_at': '{now_str}'
-}}
-step_args = {args_json}
-if step_args is not None:
-    record['args'] = step_args
-data['{step_id}'] = record
+    'hash': p['hash'],
+    'executed_at': p['executed_at'],
+}
+if p.get('step_args') is not None:
+    record['args'] = p['step_args']
+data[p['step_id']] = record
 
-with open(state_file, 'w') as f:
+tmp_file = state_file + '.tmp'
+with open(tmp_file, 'w') as f:
     json.dump(data, f, indent=2)
+os.replace(tmp_file, state_file)
 """
-    ssh_run("sudo python3 -", cfg, bootstrap=False, capture=True, input_str=update_code)
+    remote_cmd = f"sudo python3 - {shlex.quote(payload)}"
+    ssh_run(remote_cmd, cfg, bootstrap=False, capture=True, input_str=update_code)
 
 
 def get_step_status(step, local_hash, remote_record, cfg=None):
@@ -492,11 +560,14 @@ def check_dependencies(step, remote_state):
 _REMOTE_E2E_PROBE = r"""
 import glob, json, os, re, shutil, subprocess
 
-def run(cmd, timeout=15):
+APP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$")
+VALID_SLOTS = ("blue", "green")
+
+def run(argv, timeout=15):
     try:
         r = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -509,15 +580,18 @@ def run(cmd, timeout=15):
         return 1, "", str(exc)
 
 def svc_installed(name):
-    rc, out, _ = run(f"systemctl list-unit-files {name}.service 2>/dev/null")
-    return rc == 0 and f"{name}.service" in out
+    unit = name if "." in name else f"{name}.service"
+    rc, out, _ = run(["systemctl", "list-unit-files", unit])
+    return rc == 0 and unit in out
 
 def svc_active(name):
-    rc, out, _ = run(f"systemctl is-active {name}.service 2>/dev/null")
+    unit = name if "." in name else f"{name}.service"
+    rc, out, _ = run(["systemctl", "is-active", unit])
     return out == "active"
 
 def svc_enabled(name):
-    rc, out, _ = run(f"systemctl is-enabled {name}.service 2>/dev/null")
+    unit = name if "." in name else f"{name}.service"
+    rc, out, _ = run(["systemctl", "is-enabled", unit])
     return out == "enabled"
 
 nft_flushes = False
@@ -536,6 +610,7 @@ docker_installed = bool(shutil.which("docker")) and svc_installed("docker")
 docker_active = svc_active("docker") if docker_installed else False
 podman_installed = bool(shutil.which("podman")) and svc_installed("podman.socket")
 podman_active = svc_active("podman.socket") if podman_installed else False
+runtime_bin = "docker" if docker_active else ("podman" if podman_active else None)
 
 report = {
     "services": {
@@ -555,6 +630,7 @@ report = {
     },
     "ip_forward": "",
     "docker_nat": {},
+    "podman_hardening": {},
     "crowdsec_nft": {},
     "container_dns": None,
     "apps": [],
@@ -576,11 +652,11 @@ if docker_active:
             pass
     userland_proxy = daemon_cfg.get("userland-proxy", True)
 
-    _, postrouting, _ = run("iptables -t nat -S POSTROUTING 2>/dev/null")
-    _, docker_chain, _ = run("iptables -t nat -S DOCKER 2>/dev/null")
+    _, postrouting, _ = run(["iptables", "-t", "nat", "-S", "POSTROUTING"])
+    _, docker_chain, _ = run(["iptables", "-t", "nat", "-S", "DOCKER"])
     has_masq = bool(re.search(r"-j\s+MASQUERADE\b", postrouting))
 
-    _, caddy_state, _ = run("docker inspect -f '{{.State.Running}}' caddy-gateway 2>/dev/null")
+    _, caddy_state, _ = run(["docker", "inspect", "-f", "{{.State.Running}}", "caddy-gateway"])
     caddy_running = caddy_state == "true"
     has_dnat_80 = bool(re.search(r"--dport\s+80\b.*-j\s+DNAT\b", docker_chain))
     has_dnat_443 = bool(re.search(r"--dport\s+443\b.*-j\s+DNAT\b", docker_chain))
@@ -592,35 +668,44 @@ if docker_active:
         "caddy_dnat_80": has_dnat_80,
         "caddy_dnat_443": has_dnat_443,
     }
+elif podman_active:
+    _, caddy_state, _ = run(["podman", "inspect", "-f", "{{.State.Running}}", "caddy-gateway"])
+    containers_conf_ok = os.path.exists("/etc/containers/containers.conf.d/99-lamo-hardening.conf")
+    report["podman_hardening"] = {
+        "caddy_running": caddy_state == "true",
+        "containers_conf_hardened": containers_conf_ok,
+    }
 
+if runtime_bin:
     # Pick a locally cached lightweight image so we never waste bandwidth pulling during verify
-    _, imgs_out, _ = run("docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null")
+    _, imgs_out, _ = run([runtime_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"])
     local_imgs = [line.strip() for line in imgs_out.splitlines() if line.strip() and "<none>" not in line]
 
     probe_img = None
-    probe_cmd = None
+    probe_argv = None
     for img in local_imgs:
-        if img.startswith("alpine:") or img.startswith("busybox:"):
+        if img.startswith("alpine:") or img.startswith("busybox:") or img.endswith("/alpine:latest"):
             probe_img = img
-            probe_cmd = "sh -c 'nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null'"
+            probe_argv = ["sh", "-c", "nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null"]
             break
     if not probe_img:
         for img in local_imgs:
-            if img.startswith("python:"):
+            if img.startswith("python:") or "/python:" in img:
                 probe_img = img
-                probe_cmd = "python3 -c \"import socket; socket.getaddrinfo('registry.npmjs.org', 443); socket.getaddrinfo('pypi.org', 443)\""
+                probe_argv = ["python3", "-c", "import socket; socket.getaddrinfo('registry.npmjs.org', 443); socket.getaddrinfo('pypi.org', 443)"]
                 break
     if not probe_img:
         for img in local_imgs:
-            if img.startswith("node:"):
+            if img.startswith("node:") or "/node:" in img:
                 probe_img = img
-                probe_cmd = "node -e \"const d=require('dns').promises; Promise.all([d.lookup('registry.npmjs.org'), d.lookup('pypi.org')]).catch(()=>process.exit(1))\""
+                probe_argv = ["node", "-e", "const d=require('dns').promises; Promise.all([d.lookup('registry.npmjs.org'), d.lookup('pypi.org')]).catch(()=>process.exit(1))"]
                 break
     if not probe_img:
-        probe_img = "alpine:latest"
-        probe_cmd = "sh -c 'nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null'"
+        probe_img = "docker.io/library/alpine:latest" if runtime_bin == "podman" else "alpine:latest"
+        probe_argv = ["sh", "-c", "nslookup registry.npmjs.org >/dev/null && nslookup pypi.org >/dev/null"]
 
-    rc, _, err = run(f"docker run --rm --network bridge {probe_img} {probe_cmd}", timeout=15)
+    net_args = ["--network", "bridge"] if runtime_bin == "docker" else []
+    rc, _, err = run([runtime_bin, "run", "--rm", *net_args, "--", probe_img, *probe_argv], timeout=15)
     report["container_dns"] = {
         "ok": rc == 0,
         "image": probe_img,
@@ -628,7 +713,7 @@ if docker_active:
     }
 
 if report["services"]["crowdsec_bouncer_active"]:
-    rc, tables_out, err = run("nft list tables 2>/dev/null")
+    rc, tables_out, err = run(["nft", "list", "tables"])
     tables = [line.strip() for line in tables_out.splitlines() if line.strip()]
     report["crowdsec_nft"] = {
         "ok": rc == 0,
@@ -641,7 +726,7 @@ if report["services"]["crowdsec_bouncer_active"]:
 for cfg_path in sorted(glob.glob("/opt/apps/*/app.json")):
     app_dir = os.path.dirname(cfg_path)
     app_name = os.path.basename(app_dir)
-    if app_name in ("gateway", "shared", "backups"):
+    if app_name in ("gateway", "shared", "backups") or not APP_NAME_RE.match(app_name) or ".." in app_name:
         continue
     try:
         with open(cfg_path) as f:
@@ -660,13 +745,16 @@ for cfg_path in sorted(glob.glob("/opt/apps/*/app.json")):
         if os.path.exists(sp):
             try:
                 with open(sp) as f:
-                    active_slot = (json.load(f).get("active_slot") or "").strip()
+                    candidate_slot = (json.load(f).get("active_slot") or "").strip()
+                if candidate_slot in VALID_SLOTS:
+                    active_slot = candidate_slot
                 break
             except Exception:
                 pass
     container_running = None
-    if docker_active and active_slot:
-        _, c_state, _ = run(f"docker inspect -f '{{{{.State.Running}}}}' {app_name}-{active_slot} 2>/dev/null")
+    if runtime_bin and active_slot in VALID_SLOTS:
+        container_name = f"{app_name}-{active_slot}"
+        _, c_state, _ = run([runtime_bin, "inspect", "-f", "{{.State.Running}}", "--", container_name])
         container_running = c_state == "true"
     report["apps"].append({
         "name": app_name,
@@ -679,18 +767,69 @@ for cfg_path in sorted(glob.glob("/opt/apps/*/app.json")):
 print(json.dumps(report))
 """
 
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$"
+)
+_SAFE_PATH_RE = re.compile(r"^/[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]{0,512}$")
+
+
+def _validate_probe_target(domain, path="/"):
+    """Validate domain and path for workstation-side HTTPS probing (reject IP literals, ports, userinfo, control chars)."""
+    host = str(domain or "").strip().lower()
+    if host.startswith("*."):
+        return None, None, "wildcard domain cannot be probed directly"
+    if not host or any(c in host for c in ("@", ":", "/", "\\", " ", "\t", "\r", "\n")):
+        return None, None, f"invalid probe hostname: {domain!r}"
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return None, None, f"IP literal rejected for HTTPS probe: {domain!r}"
+    except ValueError:
+        pass
+    if not _HOSTNAME_RE.match(host):
+        return None, None, f"invalid FQDN for HTTPS probe: {domain!r}"
+
+    clean_path = str(path or "/").strip() or "/"
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    if not _SAFE_PATH_RE.match(clean_path) or "://" in clean_path or clean_path.startswith("//"):
+        return None, None, f"invalid healthcheck path: {path!r}"
+    return host, clean_path, ""
+
+
+class _SameHostHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow only HTTPS redirects to the exact same host (prevents workstation SSRF & HTTPS->HTTP downgrade)."""
+
+    def __init__(self, expected_host):
+        super().__init__()
+        self.expected_host = expected_host.lower()
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https":
+            raise urllib.error.URLError(f"Blocked non-HTTPS redirect to {parsed.scheme or 'unknown'} scheme")
+        target_host = (parsed.hostname or "").lower()
+        if target_host != self.expected_host:
+            raise urllib.error.URLError(f"Blocked cross-host redirect to {target_host!r}")
+        if parsed.port not in (None, 443):
+            raise urllib.error.URLError(f"Blocked redirect to non-443 port {parsed.port}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 
 def probe_external_https(domain, path="/", timeout=10):
     """Perform a live external HTTPS GET probe from the operator machine through DNS, firewall, DNAT, and Caddy."""
-    clean_path = path if str(path).startswith("/") else f"/{path}"
-    url = f"https://{domain}{clean_path}"
+    host, clean_path, err = _validate_probe_target(domain, path)
+    if err:
+        return {"url": f"https://{domain}{path}", "ok": False, "status_code": None, "error": err}
+
+    url = f"https://{host}{clean_path}"
     req = urllib.request.Request(
         url,
         method="GET",
         headers={"User-Agent": "lamo-e2e-verify/1.0"},
     )
+    opener = urllib.request.build_opener(_SameHostHTTPSRedirectHandler(host))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 200)
             return {"url": url, "ok": 200 <= code < 400, "status_code": code, "error": ""}
     except urllib.error.HTTPError as exc:
@@ -711,12 +850,23 @@ def evaluate_e2e_report(remote_report, external_probes=None):
     docker_nat = remote_report.get("docker_nat") or {}
     crowdsec_nft = remote_report.get("crowdsec_nft") or {}
 
+    podman_installed = bool(services.get("podman_installed"))
+    podman_active = bool(services.get("podman_active"))
+    podman_hardening = remote_report.get("podman_hardening") or {}
+
     if docker_installed:
         checks.append({
             "name": "docker.service",
             "status": "PASS" if docker_active else "FAIL",
             "detail": "active" if docker_active else "not active",
             "remediation": "" if docker_active else "sudo systemctl restart docker",
+        })
+    elif podman_installed:
+        checks.append({
+            "name": "podman.socket",
+            "status": "PASS" if podman_active else "FAIL",
+            "detail": "active" if podman_active else "not active",
+            "remediation": "" if podman_active else "sudo systemctl restart podman.socket",
         })
 
     if services.get("fail2ban_installed"):
@@ -824,6 +974,29 @@ def evaluate_e2e_report(remote_report, external_probes=None):
                 ),
                 "remediation": "" if dns_ok else "sudo systemctl restart docker && sudo systemctl restart crowdsec-firewall-bouncer",
             })
+    elif podman_active:
+        if "containers_conf_hardened" in podman_hardening:
+            hc_ok = bool(podman_hardening.get("containers_conf_hardened"))
+            checks.append({
+                "name": "Podman containers.conf hardening",
+                "status": "PASS" if hc_ok else "FAIL",
+                "detail": "99-lamo-hardening.conf present" if hc_ok else "missing /etc/containers/containers.conf.d/99-lamo-hardening.conf",
+                "remediation": "" if hc_ok else "./lamo node harden",
+            })
+        dns_info = remote_report.get("container_dns")
+        if isinstance(dns_info, dict):
+            dns_ok = bool(dns_info.get("ok"))
+            img = dns_info.get("image", "container")
+            checks.append({
+                "name": "Container DNS egress (build path)",
+                "status": "PASS" if dns_ok else "FAIL",
+                "detail": (
+                    f"resolved registry.npmjs.org & pypi.org from {img}"
+                    if dns_ok
+                    else f"DNS lookup failed inside {img}: {dns_info.get('error', 'unknown error')}"
+                ),
+                "remediation": "" if dns_ok else "sudo systemctl restart podman.socket",
+            })
 
     for app in remote_report.get("apps") or []:
         name = app.get("name", "app")
@@ -919,35 +1092,48 @@ def execute_step(step, cfg, force=False, remote_state=None, verify=True):
     print(f" ==> [{step['id']}] Executing {step['script']} ({reason}, hash: {local_hash})...")
     print(f"------------------------------------------------------------------")
 
-    # 1. Upload files
-    ssh_run("mkdir -p /tmp/provision-scripts/templates", cfg, bootstrap=step["bootstrap"])
-    main_file = SCRIPTS_DIR / step["script"]
-    if not scp_upload(str(main_file), "/tmp/provision-scripts/", cfg, bootstrap=step["bootstrap"]):
-        print(f"ERROR: Failed to upload {main_file}")
-        return False
-
-    for extra in step.get("extra_files", []):
-        extra_path = BASE_DIR / extra
-        dest = "/tmp/provision-scripts/templates/" if "templates" in extra else "/tmp/provision-scripts/"
-        scp_upload(str(extra_path), dest, cfg, bootstrap=step["bootstrap"])
-
-    # 2. Build command arguments
-    cmd_args = [cfg.get(arg_key, "") for arg_key in step.get("args", [])]
-    args_str = " ".join(cmd_args)
-    remote_cmd = (
-        f"chmod +x /tmp/provision-scripts/*.sh /tmp/provision-scripts/*.py 2>/dev/null || true && "
-        f"sudo /tmp/provision-scripts/{step['script']} {args_str}"
+    # 1. Upload files into an exclusive private staging directory (0700, random suffix)
+    stage_dir = f"/tmp/lamo-provision-{secrets.token_hex(8)}"
+    stage_q = shlex.quote(stage_dir)
+    ok_mkdir, _, err_mkdir = ssh_run(
+        f"umask 077 && mkdir -m 0700 -- {stage_q} && mkdir -m 0700 -- {shlex.quote(stage_dir + '/templates')}",
+        cfg,
+        bootstrap=step["bootstrap"],
     )
-
-    # 3. Execute
-    ok, _, _ = ssh_run(remote_cmd, cfg, bootstrap=step["bootstrap"], capture=False)
-    if not ok:
-        print(f"ERROR: Execution failed for {step['id']}")
-        ssh_run("rm -rf /tmp/provision-scripts", cfg, bootstrap=step["bootstrap"], capture=True)
+    if not ok_mkdir:
+        print(f"ERROR: Failed to create private staging directory {stage_dir}: {err_mkdir}")
         return False
 
-    # 4. Clean up temporary uploaded scripts
-    ssh_run("rm -rf /tmp/provision-scripts", cfg, bootstrap=step["bootstrap"], capture=True)
+    try:
+        main_file = SCRIPTS_DIR / step["script"]
+        if not scp_upload(str(main_file), f"{stage_dir}/", cfg, bootstrap=step["bootstrap"]):
+            print(f"ERROR: Failed to upload {main_file}")
+            return False
+
+        for extra in step.get("extra_files", []):
+            extra_path = BASE_DIR / extra
+            dest = f"{stage_dir}/templates/" if "templates" in extra else f"{stage_dir}/"
+            if not scp_upload(str(extra_path), dest, cfg, bootstrap=step["bootstrap"]):
+                print(f"ERROR: Failed to upload {extra_path}")
+                return False
+
+        # 2. Build safely shell-quoted command arguments
+        cmd_args = [shlex.quote(str(cfg.get(arg_key, ""))) for arg_key in step.get("args", [])]
+        args_str = " ".join(cmd_args)
+        script_remote = shlex.quote(f"{stage_dir}/{step['script']}")
+        remote_cmd = (
+            f"chmod 0700 -- {stage_q}/*.sh {stage_q}/*.py 2>/dev/null || true && "
+            f"sudo -- {script_remote}" + (f" {args_str}" if args_str else "")
+        )
+
+        # 3. Execute
+        ok, _, _ = ssh_run(remote_cmd, cfg, bootstrap=step["bootstrap"], capture=False)
+        if not ok:
+            print(f"ERROR: Execution failed for {step['id']}")
+            return False
+    finally:
+        # 4. Always clean up private staging directory
+        ssh_run(f"rm -rf -- {stage_q}", cfg, bootstrap=step["bootstrap"], capture=True)
 
     # 5. Post-step live E2E health gate before recording step as COMPLETED
     if verify and step["id"] in E2E_VERIFY_STEPS:

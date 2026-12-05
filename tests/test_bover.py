@@ -29,6 +29,43 @@ bover_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bover_mod)
 
 
+class TestPortableManagedSecrets(unittest.TestCase):
+    def test_backup_requires_a_hybrid_recipient_before_reading_the_secret(self):
+        with patch.object(bover_mod, "decrypt_managed_secret") as decrypt:
+            with self.assertRaisesRegex(ValueError, "hybrid age recipient"):
+                bover_mod.manage_secrets("backup", "demo", "keyring", "age1classic")
+        decrypt.assert_not_called()
+
+    def test_backup_only_outputs_age_encryption(self):
+        with (patch.object(bover_mod.shutil, "which", return_value="/usr/bin/age"),
+              patch.object(bover_mod, "decrypt_managed_secret", return_value=b"synthetic fixture"),
+              patch.object(bover_mod.subprocess, "run") as process):
+            bover_mod.manage_secrets("backup", "demo", "keyring", "age1pq1qxyzz")
+        process.assert_called_once_with(
+            ["age", "--encrypt", "--armor", "--recipient", "age1pq1qxyzz"],
+            input=b"synthetic fixture", check=True,
+        )
+
+    def test_restore_cannot_replace_an_existing_credential(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "store" / "keyring.cred"
+            path.parent.mkdir()
+            path.write_bytes(b"existing container")
+            with (patch.object(bover_mod, "managed_secret_path", return_value=path),
+                  patch.object(bover_mod, "load_app_config", return_value={"name": "demo"}),
+                  patch.object(bover_mod, "get_or_create_app_user"),
+                  patch.object(bover_mod.sys, "stdin", MagicMock()),
+                  patch.object(bover_mod.subprocess, "run", return_value=MagicMock(stdout=b"new container")),
+                  patch.object(bover_mod, "materialize_managed_secret") as materialize,
+                  patch.object(bover_mod.os, "fchown")):
+                bover_mod.sys.stdin.buffer.read.return_value = b"synthetic fixture"
+                with self.assertRaises(FileExistsError):
+                    bover_mod.manage_secrets("restore", "demo", "keyring")
+            self.assertEqual(path.read_bytes(), b"existing container")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            materialize.assert_not_called()
+
+
 class TestAppEnvironment(unittest.TestCase):
     def test_atomically_updates_read_only_existing_environment(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -458,11 +495,12 @@ class TestBoverVaultAndIsolation(unittest.TestCase):
         # Create dummy file
         (data_dir / "file.txt").write_text("hello data")
 
-        # Create app.json
+        # Create app.json (include_shared_env explicitly opted-in here)
         cfg_data = {
             "name": app_name,
             "domain": "test.example.com",
             "port": 8080,
+            "include_shared_env": True,
             "volumes": [f"{data_dir}:/data"]
         }
         (app_dir / "app.json").write_text(json.dumps(cfg_data))
@@ -788,7 +826,7 @@ class TestBoverVaultAndIsolation(unittest.TestCase):
             def __exit__(self, *args):
                 pass
 
-        with patch("urllib.request.urlopen", return_value=MockResponse(xml_response)):
+        with patch.object(bover_mod, "_s3_open", return_value=MockResponse(xml_response)):
             ok, objs = bover_mod.s3_sigv4_list(
                 endpoint_url="https://test_acc.r2.cloudflarestorage.com",
                 bucket="test-bucket",
@@ -801,7 +839,7 @@ class TestBoverVaultAndIsolation(unittest.TestCase):
             self.assertEqual(objs[0]["key"], "myapp/backup_myapp_2026-11-09_05-00-00.tar.gz")
             self.assertEqual(objs[0]["size"], 12345)
 
-        with patch("urllib.request.urlopen", return_value=MockResponse(b"GZIP_TAR_MOCK_DATA")):
+        with patch.object(bover_mod, "_s3_open", return_value=MockResponse(b"GZIP_TAR_MOCK_DATA")):
             ok, data = bover_mod.s3_sigv4_get(
                 endpoint_url="https://test_acc.r2.cloudflarestorage.com",
                 bucket="test-bucket",
@@ -1161,16 +1199,19 @@ class TestGitSyncDeployment(unittest.TestCase):
             "auto_deploy": True, "ci_failure_alerts": True,
         }
         with tempfile.TemporaryDirectory() as tmp:
-            config_path = Path(tmp) / "app.json"
+            app_dir = Path(tmp) / "demo"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            config_path = app_dir / "app.json"
             config_path.write_text(json.dumps(config))
-            with patch.object(bover_mod, "get_all_app_configs", return_value=[config_path]), \
+            with patch.object(bover_mod, "APPS_DIR", Path(tmp)), \
+                 patch.object(bover_mod, "get_all_app_configs", return_value=[config_path]), \
                  patch.object(bover_mod, "load_deploy_journal", return_value=None), \
                  patch.object(bover_mod, "load_app_state", return_value={"commit": "1234567"}), \
                  patch.object(bover_mod, "run_cmd", return_value=f"1234567\t{branch}\n7654321\t{failure}") as run, \
                  patch.object(bover_mod, "notify_ci_failures") as notify, \
                  patch.object(bover_mod, "deploy_app") as deploy:
                 bover_mod.check_autodeploy()
-            self.assertIn("'refs/tags/bover-ci-failure/*'", run.call_args.args[0])
+            self.assertIn("refs/tags/bover-ci-failure/*", run.call_args.args[0])
             notify.assert_called_once_with("demo", config["repo"], {branch: "1234567", failure: "7654321"})
             deploy.assert_not_called()
 
@@ -1398,15 +1439,15 @@ class TestBoverPermissionAndIsolationRegression(unittest.TestCase):
             ok = bover_mod.deploy_app(app_name, no_pull=True)
             self.assertTrue(ok)
 
-            # Find the 'docker run' command
-            executed_cmds = [c[0][0] for c in mock_cmd.call_args_list if isinstance(c[0][0], str)]
-            docker_runs = [cmd for cmd in executed_cmds if "docker run" in cmd]
-            self.assertTrue(len(docker_runs) > 0, "docker run must have been executed")
-            run_cmd_str = docker_runs[0]
+            # Find the 'docker run' command (executed safely as argv list, shell=False)
+            docker_runs = [
+                c[0][0] for c in mock_cmd.call_args_list
+                if isinstance(c[0][0], list) and c[0][0][:2] == ["docker", "run"]
+            ]
+            self.assertTrue(len(docker_runs) > 0, "docker run must have been executed as argv list")
+            run_cmd_str = " ".join(docker_runs[0])
 
             # Assert essential security and permission parameters:
-            self.assertIn("--group-add 987", run_cmd_str,
-                          "docker run must include '--group-add {bover_gid}' so container can access bover group files")
             self.assertIn("--user 2194:2194", run_cmd_str,
                           "docker run must enforce dedicated app user UID:GID")
             self.assertIn("--security-opt no-new-privileges:true", run_cmd_str)
@@ -1414,10 +1455,11 @@ class TestBoverPermissionAndIsolationRegression(unittest.TestCase):
             # Assert permissions were reconciled on completion
             mock_reconcile.assert_called_with(app_name)
 
-    def test_docker_compose_deploy_injects_group_add_bover_regression(self):
+    def test_docker_compose_deploy_isolates_app_user_without_bover_group_regression(self):
         """
-        Verify that deploying a Docker Compose app generates an override containing
-        group_add: - "{bover_gid}".
+        Verify that deploying a Docker Compose app generates a hardened override
+        enforcing dedicated app UID:GID, privileged: false, isolated app network,
+        and NO shared bover group_add (preventing cross-tenant disclosure).
         """
         app_name = "composereg"
         app_dir = self.apps_dir / app_name
@@ -1456,9 +1498,10 @@ services:
             override_file = app_dir / ".lamo-override-blue.yml"
             self.assertTrue(override_file.exists())
             content = override_file.read_text()
-            self.assertIn("group_add:", content)
-            self.assertIn('"987"', content, "docker-compose override must inject group_add with bover_gid")
+            self.assertNotIn("group_add:", content, "docker-compose override must NOT inject shared bover group_add")
             self.assertIn('user: "2050:2050"', content)
+            self.assertIn("privileged: false", content)
+            self.assertIn("bover-net-composereg", content)
 
     def test_reconcile_app_permissions_regression(self):
         """
@@ -1471,7 +1514,8 @@ services:
             ok = bover_mod.reconcile_app_permissions("mytest")
             self.assertTrue(ok)
             called_cmd = mock_cmd.call_args[0][0]
-            self.assertIn("/usr/local/bin/bover-helper chown-app mytest", called_cmd)
+            self.assertIsInstance(called_cmd, list)
+            self.assertEqual(called_cmd[-3:], ["/usr/local/bin/bover-helper", "chown-app", "mytest"])
 
         # Failure case: returns False without raising
         with patch.object(bover_mod, "APPS_DIR", Path("/opt/apps")), \
@@ -1482,31 +1526,42 @@ services:
 
     def test_bover_helper_script_permissions_contract_regression(self):
         """
-        Verify that bover-helper.sh strictly implements SetGID (2770) on data dirs,
-        mode 660 on files, mode 660 on .bover* / lock / state / json files,
-        and adds app users to group bover.
+        Verify that bover-helper.sh enforces strict per-app isolation:
+        - Rejects reserved infrastructure names
+        - Creates app users with private groups (NEVER -G bover)
+        - Uses symlink-safe chown -h and find ! -type l
+        - Protects control-plane files under bover:bover (0640)
+        - Uses POSIX ACLs (setfacl) on /data and exposes scoped systemctl & migrate-isolation
         """
         helper_path = BASE_DIR / "scripts" / "bover-helper.sh"
         self.assertTrue(helper_path.exists())
         content = helper_path.read_text()
 
-        # SetGID on data directory
-        self.assertIn('chmod 2770 "${APP_DIR}/data"', content,
-                      "bover-helper must set SetGID (2770) on data directory")
-        self.assertIn('find "${APP_DIR}/data" -type d -exec chmod 2770', content,
-                      "bover-helper must set 2770 on subdirectories")
-        self.assertIn('find "${APP_DIR}/data" -type f -exec chmod 660', content,
-                      "bover-helper must set 660 on data files")
+        # Reserved names blocked
+        self.assertIn("gateway|shared|backups", content)
 
-        # Permissions on deployment lock, state and app.json
-        self.assertIn('chmod 660 "${f}"', content)
+        # Private user group only (NEVER add app_* to shared 'bover' group)
+        self.assertIn("useradd -r -U", content)
+        self.assertNotIn('-G bover "${APP_USER}"', content)
+        self.assertNotIn('usermod -a -G bover "${APP_USER}"', content)
+
+        # Symlink & hardlink safe data permissions + POSIX ACLs for bover
+        self.assertIn('chmod 2770 "${data_dir}"', content)
+        self.assertIn("-xdev -type d ! -type l", content)
+        self.assertIn("-xdev -type f ! -type l -links 1", content)
+        self.assertIn("setfacl -R -P -m u:bover:rwX", content)
+
+        # Control-plane metadata owned by bover:bover (0640)
+        self.assertIn('chown -h bover:bover "${APP_DIR}"', content)
+        self.assertIn('chmod 0640 "${f}"', content)
         self.assertIn('.*lock*', content)
         self.assertIn('.*state*', content)
         self.assertIn('.bover*', content)
 
-        # App user added to bover group
-        self.assertIn('-G bover "${APP_USER}"', content)
-        self.assertIn('usermod -a -G bover "${APP_USER}"', content)
+        # Scoped systemctl and zero-downtime tenant migration verbs
+        self.assertIn('if [[ "${ACTION}" == "systemctl" ]]; then', content)
+        self.assertIn("migrate-isolation)", content)
+        self.assertIn('gpasswd -d "${APP_USER}" bover', content)
 
     def test_backup_wal_reconciles_permissions_in_all_phases_regression(self):
         """
@@ -1576,9 +1631,10 @@ services:
             self.assertGreaterEqual(len(fail_reconcile_calls), 2,
                                     "reconcile_app_permissions must execute in finally: even on unexpected failure")
 
-    def test_cron_job_ephemeral_run_injects_group_add_regression(self):
+    def test_cron_job_ephemeral_run_enforces_isolated_user_and_network_regression(self):
         """
-        Verify that execute_cron_job in 'run' mode injects --group-add {bover_gid}.
+        Verify that execute_cron_job in 'run' mode runs as dedicated app UID:GID
+        on the per-app isolated network without injecting --group-add bover.
         """
         app_name = "cronapp"
         app_dir = self.apps_dir / app_name
@@ -1610,9 +1666,11 @@ services:
             self.assertEqual(res["status"], "SUCCESS")
 
             called_args = mock_run.call_args[0][0]
-            self.assertIn("--group-add", called_args)
-            idx = called_args.index("--group-add")
-            self.assertEqual(called_args[idx + 1], "987")
+            self.assertNotIn("--group-add", called_args)
+            self.assertIn("--user", called_args)
+            self.assertEqual(called_args[called_args.index("--user") + 1], "2099:2099")
+            self.assertIn("--network", called_args)
+            self.assertEqual(called_args[called_args.index("--network") + 1], "bover-net-cronapp")
 
     def test_backup_retries_flow_success(self):
         """Test enqueuing a backup retry and recovering upon successful retry."""
@@ -1898,8 +1956,12 @@ services:
         self.assertIn("ExecStart=/usr/local/bin/bover watchdog check", units["/etc/systemd/system/bover-watchdog.service"])
         self.assertIn("/etc/systemd/system/bover-watchdog.timer", units)
 
-        ran_cmds = [c[0][0] for c in mock_run.call_args_list]
-        self.assertTrue(any("usermod -aG adm bover" in c for c in ran_cmds))
+        self.assertIn("/var/run/docker.sock", units["/etc/systemd/system/bover-audit.service"])
+        self.assertIn("bover-secrets.service", units["/etc/systemd/system/bover-gateway.service"])
+        self.assertIn("bover-secrets.service", units["/etc/systemd/system/bover-app@.service"])
+
+        ran_cmds = [" ".join(c[0][0]) if isinstance(c[0][0], list) else str(c[0][0]) for c in mock_run.call_args_list]
+        self.assertFalse(any("usermod -aG adm bover" in c for c in ran_cmds))
         self.assertTrue(any("systemctl enable bover-boot-notify.service" in c for c in ran_cmds))
         self.assertTrue(any("systemctl enable --now bover-watchdog.timer" in c for c in ran_cmds))
 
@@ -1966,18 +2028,337 @@ services:
             def __exit__(self, *args):
                 return False
 
-        with patch.object(bover_mod.urllib.request, "urlopen", return_value=_FakeResp()):
+        fake_public_dns = [(bover_mod.socket.AF_INET, bover_mod.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        class _FakeOpener:
+            def __init__(self, result=None, exc=None):
+                self._result = result
+                self._exc = exc
+            def open(self, req, timeout=10):
+                if self._exc:
+                    raise self._exc
+                return self._result
+
+        with patch.object(bover_mod.socket, "getaddrinfo", return_value=fake_public_dns), \
+             patch.object(bover_mod.urllib.request, "build_opener", return_value=_FakeOpener(result=_FakeResp())):
             ok, code, err = bover_mod._probe_watchdog_url("https://demoapp.example/api/health", health_path="/api/health", retries=0)
             self.assertTrue(ok)
             self.assertEqual(code, 200)
             self.assertEqual(err, "")
 
         err_502 = bover_mod.urllib.error.HTTPError("https://demoapp.example/api/health", 502, "Bad Gateway", {}, None)
-        with patch.object(bover_mod.urllib.request, "urlopen", side_effect=err_502):
+        with patch.object(bover_mod.socket, "getaddrinfo", return_value=fake_public_dns), \
+             patch.object(bover_mod.urllib.request, "build_opener", return_value=_FakeOpener(exc=err_502)):
             ok, code, err = bover_mod._probe_watchdog_url("https://demoapp.example/api/health", health_path="/api/health", retries=0)
             self.assertFalse(ok)
             self.assertEqual(code, 502)
             self.assertIn("502", err)
+
+        # SSRF regression: private/loopback/metadata IPs and cross-host redirects must be rejected
+        ok_ip, _, err_ip = bover_mod._probe_watchdog_url("https://127.0.0.1/admin", retries=0)
+        self.assertFalse(ok_ip)
+        self.assertIn("FQDN", err_ip)
+        fake_priv_dns = [(bover_mod.socket.AF_INET, bover_mod.socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
+        with patch.object(bover_mod.socket, "getaddrinfo", return_value=fake_priv_dns):
+            ok_priv, _, err_priv = bover_mod._probe_watchdog_url("https://meta.example/", retries=0)
+            self.assertFalse(ok_priv)
+            self.assertIn("non-public", err_priv)
+
+    def test_milestone2_security_regressions(self):
+        # 1. Reserved infrastructure names rejected for apps, allowed for gateway secrets
+        for reserved in ("gateway", "shared", "backups"):
+            with self.assertRaises(ValueError):
+                bover_mod.validate_app_name(reserved)
+        self.assertEqual(bover_mod.managed_secret_path("gateway", "cf-token").parent.name, "gateway")
+
+        # 2. Cross-tenant manifest name spoofing blocked in iter_valid_app_configs
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp)
+            (apps / "appa").mkdir()
+            (apps / "appb").mkdir()
+            (apps / "appa" / "app.json").write_text(json.dumps({"name": "appb", "domain": "a.example.com", "port": 8000}))
+            (apps / "appb" / "app.json").write_text(json.dumps({"name": "appb", "domain": "b.example.com", "port": 8000}))
+            with patch.object(bover_mod, "APPS_DIR", apps):
+                valid = [name for name, _, _ in bover_mod.iter_valid_app_configs()]
+                self.assertEqual(valid, ["appb"])
+
+        # 3. Cross-container selector blocked
+        self.assertEqual(bover_mod.validate_container_name_for_app("appa", "caddy-gateway"), "appa-blue")
+        self.assertEqual(bover_mod.validate_container_name_for_app("appa", "appb-green"), "appa-blue")
+        self.assertEqual(bover_mod.validate_container_name_for_app("appa", "appa-green"), "appa-green")
+
+        # 4. Sensitive host & cross-app volume mounts blocked
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp)
+            app_dir = apps / "appa"
+            (app_dir / "data").mkdir(parents=True)
+            with patch.object(bover_mod, "APPS_DIR", apps):
+                for bad_vol in ("/etc/shadow:/mnt:ro", "/var/run/docker.sock:/var/run/docker.sock", f"{apps}/appb/data:/mnt", "foo\n  privileged: true:/x"):
+                    with self.assertRaises(ValueError):
+                        bover_mod.validate_volume_spec(bad_vol, app_dir)
+                self.assertEqual(bover_mod.validate_volume_spec(f"{app_dir}/data:/data", app_dir), f"{app_dir}/data:/data")
+                self.assertEqual(
+                    bover_mod.validate_volume_spec("/usr/share/zoneinfo:/usr/share/zoneinfo:ro", app_dir),
+                    "/usr/share/zoneinfo:/usr/share/zoneinfo:ro",
+                )
+                with self.assertRaises(ValueError):
+                    bover_mod.validate_volume_spec("/usr/share/zoneinfo:/usr/share/zoneinfo", app_dir)
+                with self.assertRaises(ValueError):
+                    bover_mod.validate_volume_spec("/usr/bin:/host-bin:ro", app_dir)
+
+        # 5. Materialize secrets continues past orphaned scope without crashing boot
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            (store / "deletedapp").mkdir(parents=True)
+            (store / "gateway").mkdir(parents=True)
+            (store / "deletedapp" / "api.cred").write_bytes(b"enc1")
+            (store / "gateway" / "cf.cred").write_bytes(b"enc2")
+            seen = []
+
+            def fake_mat(scope, name):
+                seen.append((scope, name))
+                if scope == "deletedapp":
+                    raise KeyError("missing user")
+
+            with patch.object(bover_mod, "MANAGED_SECRET_STORE", store), \
+                 patch.object(bover_mod, "materialize_managed_secret", side_effect=fake_mat):
+                bover_mod.manage_secrets("materialize")
+            self.assertEqual(seen, [("deletedapp", "api"), ("gateway", "cf")])
+
+    def test_milestone3_gateway_compose_and_network_regressions(self):
+        # 1. Caddyfile directive injection blocked in domain and redirects
+        for bad_dom in ("evil.com {\n  respond {env.BOVER_DNS_X}\n}\n#", "a.com;b.com", "evil.com {env.SECRET}"):
+            with self.assertRaises(ValueError):
+                bover_mod.generate_caddy_rule("demo", bad_dom, 8000, "demo-blue")
+            with self.assertRaises(ValueError):
+                bover_mod.generate_caddy_rule("demo", "demo.example.com", 8000, "demo-blue", redirects=[bad_dom])
+
+        # 2. Direct clients get spoofable CF-Connecting-IP stripped
+        rule_direct = bover_mod.generate_caddy_rule("demo", "demo.example.com", 8000, "demo-blue")
+        self.assertIn("header_up -CF-Connecting-IP", rule_direct)
+        self.assertIn("header_up X-Forwarded-For {remote_host}", rule_direct)
+
+        # 3. Gateway DNS secret ACL blocks cross-app secret selection
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            apps = Path(tmp) / "apps"
+            (apps / "appa").mkdir(parents=True)
+            (apps / "appb").mkdir(parents=True)
+            with patch.object(bover_mod, "MANAGED_SECRET_STORE", store), \
+                 patch.object(bover_mod, "APPS_DIR", apps):
+                with self.assertRaises(ValueError):
+                    bover_mod.verify_gateway_secret_scope("appa", "appb-dns")
+                bover_mod.verify_gateway_secret_scope("appa", "appa-dns")
+
+        # 4. Multi-service Compose validation preserves sidecars (app + redis) but blocks privileged/host-escape
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp)
+            app_dir = apps / "myapp"
+            app_dir.mkdir(parents=True)
+            safe_compose = app_dir / "docker-compose.yml"
+            safe_compose.write_text(
+                "services:\n"
+                "  web:\n"
+                "    image: app:latest\n"
+                "  redis:\n"
+                "    image: redis:7-alpine\n"
+                "    volumes:\n"
+                "      - redis_data:/data\n"
+            )
+            with patch.object(bover_mod, "APPS_DIR", apps), \
+                 patch.object(bover_mod, "run_cmd", side_effect=RuntimeError("no docker")):
+                svcs = bover_mod.validate_and_enumerate_compose_services(safe_compose, app_dir, {})
+                self.assertEqual(svcs, ["web", "redis"])
+
+            evil_compose = app_dir / "docker-compose-evil.yml"
+            evil_compose.write_text(
+                "services:\n"
+                "  web:\n"
+                "    image: app:latest\n"
+                "  sidecar:\n"
+                "    image: alpine\n"
+                "    privileged: true\n"
+            )
+            with patch.object(bover_mod, "APPS_DIR", apps), \
+                 patch.object(bover_mod, "run_cmd", side_effect=RuntimeError("no docker")):
+                with self.assertRaises(ValueError):
+                    bover_mod.validate_and_enumerate_compose_services(evil_compose, app_dir, {})
+
+        # 5. Per-app isolated network naming
+        self.assertEqual(bover_mod.get_app_network_name("myapp"), "bover-net-myapp")
+
+    def test_milestone4_vault_s3_and_backup_security_regressions(self):
+        import tarfile
+
+        # 1. vault_encrypt / vault_decrypt use env:BOVER_VAULT_PASS (never pass:<key> in argv)
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / ".vault"
+            with patch.object(bover_mod, "VAULT_DIR", vault), \
+                 patch.object(bover_mod, "S3_CONFIG_FILE", vault / "s3.json"):
+                # Dual-read legacy plaintext s3.json fallback
+                vault.mkdir(parents=True)
+                (vault / "s3.json").write_text(json.dumps({
+                    "account_id": "acc1", "access_key": "ak", "secret_key": "sk", "bucket": "bk"
+                }))
+                loaded = bover_mod.load_s3_config()
+                self.assertEqual(loaded["bucket"], "bk")
+                # Migrate plaintext s3.json -> encrypted s3.enc
+                self.assertTrue(bover_mod.migrate_plaintext_s3_vault())
+                self.assertFalse((vault / "s3.json").exists())
+                self.assertTrue((vault / "s3.enc").exists())
+                loaded_enc = bover_mod.load_s3_config()
+                self.assertEqual(loaded_enc["secret_key"], "sk")
+
+        # 2. S3 SigV4 blocks plaintext http:// non-loopback endpoints & 3xx redirects, and encodes keys
+        ok_http, err_http = bover_mod.s3_sigv4_get("http://evil.example.com", "bk", "a/b.tar.gz", "ak", "sk")
+        self.assertFalse(ok_http)
+        self.assertIn("HTTPS required", err_http)
+
+        handler = bover_mod._S3NoRedirectHandler()
+        with self.assertRaises(bover_mod.urllib.error.URLError):
+            handler.redirect_request(None, None, 302, "Found", {}, "https://attacker.example/leak")
+
+        captured_urls = []
+        class _FakeS3Resp:
+            status = 200
+            def read(self, n=-1): return b"OK"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def _cap_open(req, timeout=120):
+            captured_urls.append(req.full_url)
+            return _FakeS3Resp()
+        with patch.object(bover_mod, "_s3_open", side_effect=_cap_open):
+            ok_enc, _ = bover_mod.s3_sigv4_get("https://acc.r2.cloudflarestorage.com", "my-bucket", "app/a?b#c.tar.gz", "ak", "sk")
+            self.assertTrue(ok_enc)
+            self.assertIn("%3Fb%23c.tar.gz", captured_urls[0])
+
+        # 3. verify_backup_archive rejects symlinks in tar archives AND decrypts .tar.gz.enc transparently
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sym_tar = tmp_p / "evil.tar.gz"
+            with tarfile.open(sym_tar, "w:gz") as tar:
+                ti = tarfile.TarInfo("data/escape")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "/etc/passwd"
+                tar.addfile(ti)
+            ok_sym, res_sym = bover_mod.verify_backup_archive(sym_tar)
+            self.assertFalse(ok_sym)
+            self.assertIn("Disallowed special archive member", res_sym["error"])
+
+            # Encrypted .tar.gz.enc roundtrip verification
+            good_tar = tmp_p / "good.tar.gz"
+            app_json = tmp_p / "app.json"
+            app_json.write_text(json.dumps({"name": "demo"}))
+            with tarfile.open(good_tar, "w:gz") as tar:
+                tar.add(app_json, arcname="app.json")
+            enc_tar = tmp_p / "good.tar.gz.enc"
+            with patch.object(bover_mod, "VAULT_DIR", tmp_p / ".vault"):
+                bover_mod.vault_encrypt_file(good_tar, enc_tar)
+                ok_dec, res_dec = bover_mod.verify_backup_archive(enc_tar)
+                self.assertTrue(ok_dec)
+                self.assertTrue(res_dec["encrypted"])
+                self.assertTrue(res_dec["app_json_valid"])
+
+        # 4. run_app_backup skips symlinks in /data and excludes shared.env by default
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp) / "apps"
+            app_dir = apps / "symapp"
+            data_dir = app_dir / "data"
+            data_dir.mkdir(parents=True)
+            secret_file = apps / ".vault" / "secret.txt"
+            secret_file.parent.mkdir(parents=True)
+            secret_file.write_text("TOP_SECRET_VAULT")
+            (data_dir / "leak.txt").symlink_to(secret_file)
+            (data_dir / "normal.txt").write_text("normal")
+            (app_dir / "app.json").write_text(json.dumps({"name": "symapp", "domain": "s.example.com", "port": 8080}))
+            (apps / "shared").mkdir()
+            (apps / "shared" / ".env").write_text("SHARED_SECRET=do_not_leak\n")
+            uploaded = []
+            with patch.object(bover_mod, "APPS_DIR", apps), \
+                 patch.object(bover_mod, "load_s3_config", return_value={"bucket": "b", "access_key": "a", "secret_key": "s", "account_id": "id"}), \
+                 patch.object(bover_mod, "s3_sigv4_put", side_effect=lambda **kw: (uploaded.append(kw["data"]), (True, "OK"))[1]), \
+                 patch.object(bover_mod, "reconcile_app_permissions"):
+                ok_bk, _, _, _ = bover_mod.run_app_backup("symapp", notify=False)
+                self.assertTrue(ok_bk)
+                import io
+                with tarfile.open(fileobj=io.BytesIO(uploaded[0]), mode="r:gz") as tar:
+                    names = tar.getnames()
+                    self.assertIn("data/normal.txt", names)
+                    self.assertNotIn("data/leak.txt", names)
+                    self.assertNotIn("shared.env", names)
+
+        # 5. run_backups_batch isolates uncaught per-app exceptions so sibling apps still run
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(bover_mod, "DB_PATH", Path(tmp) / "stats.db"), \
+                 patch.object(bover_mod, "load_s3_config", return_value={"bucket": "b"}), \
+                 patch.object(bover_mod, "run_app_backup", side_effect=[RuntimeError("corrupt db"), (True, "app2/ok.tar.gz", 100, 0.5)]), \
+                 patch.object(bover_mod, "notify_backup_summary") as mock_summary:
+                res = bover_mod.run_backups_batch(["app1", "app2"], is_automated=True)
+                self.assertEqual(len(res), 2)
+                self.assertFalse(res[0]["success"])
+                self.assertTrue(res[1]["success"])
+                mock_summary.assert_called_once()
+
+    def test_milestone5_host_scripts_and_harden_node_contract(self):
+        """Verify security invariants across hardened host provisioning and migration scripts."""
+        scripts_dir = BASE_DIR / "scripts"
+
+        # 02-harden-ssh.sh: PermitUserRC no, PAM alert instead of /etc/ssh/sshrc
+        s02 = (scripts_dir / "02-harden-ssh.sh").read_text()
+        self.assertIn("PermitUserRC no", s02)
+        self.assertIn("pam_exec.so seteuid", s02)
+        self.assertIn("runuser -u bover", s02)
+
+        # 03-harden-system.sh: no adm group for bover, no 0666 log, Trivy SHA-256 verification
+        s03 = (scripts_dir / "03-harden-system.sh").read_text()
+        self.assertNotIn("usermod -aG adm bover", s03)
+        self.assertNotIn("chmod 0666", s03)
+        self.assertNotIn("chmod 666", s03)
+        self.assertIn("sha256sum ", s03)
+        self.assertIn('EXPECTED_SHA}" == "${ACTUAL_SHA}"', s03)
+        self.assertIn("runuser -u bover", s03)
+        self.assertIn("log_user_command", s03)
+
+        # 06-custom-prompt-motd.sh: never source /opt/apps/.docker-summary.env, preserve PROMPT_COMMAND
+        s06 = (scripts_dir / "06-custom-prompt-motd.sh").read_text()
+        self.assertNotIn(". /opt/apps/.docker-summary.env", s06)
+        self.assertNotIn("source /opt/apps/.docker-summary.env", s06)
+        self.assertIn('PROMPT_COMMAND="${PROMPT_COMMAND:+${PROMPT_COMMAND}; }set_bash_prompt"', s06)
+
+        # 08-setup-app-user-and-docker-hardening.sh: no wildcard sudoers, no global safe.directory *, atomic daemon.json
+        s08 = (scripts_dir / "08-setup-app-user-and-docker-hardening.sh").read_text()
+        s08_active = "\n".join(line for line in s08.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("bover-app@*", s08_active)
+        self.assertNotIn("/bin/systemctl", s08_active)
+        self.assertNotIn('safe.directory "*"', s08_active)
+        self.assertNotIn("safe.directory '*'", s08_active)
+        self.assertIn("visudo -cf", s08)
+        self.assertIn("99-lamo-hardening.conf", s08)
+
+        # 09-cis-hardening.sh: PermitUserRC no, Podman hardening parity
+        s09 = (scripts_dir / "09-cis-hardening.sh").read_text()
+        self.assertIn("PermitUserRC no", s09)
+        self.assertIn("99-lamo-hardening.conf", s09)
+
+        # 12-setup-crowdsec.sh: signed-by APT keyring (no curl | bash), ssh.socket, env bouncer key
+        s12 = (scripts_dir / "12-setup-crowdsec.sh").read_text()
+        s12_active = "\n".join(line for line in s12.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("| sudo bash", s12_active)
+        self.assertNotIn("| bash", s12_active)
+        self.assertIn("signed-by=/etc/apt/keyrings/crowdsec.gpg", s12_active)
+        self.assertIn("ssh.socket", s12)
+        self.assertIn("lamo-private-whitelist.yaml", s12)
+        self.assertIn('os.environ.get("NEW_BOUNCER_KEY"', s12)
+
+        # harden-node.sh: exists, executable, supports DRY_RUN=1 and all migration steps
+        harden_path = scripts_dir / "harden-node.sh"
+        self.assertTrue(harden_path.exists())
+        harden = harden_path.read_text()
+        self.assertIn("DRY_RUN", harden)
+        self.assertIn("migrate-isolation", harden)
+        self.assertIn("visudo -cf", harden)
+        self.assertIn("99-lamo-hardening.conf", harden)
+        self.assertIn("PermitUserRC no", harden)
 
 
 if __name__ == "__main__":

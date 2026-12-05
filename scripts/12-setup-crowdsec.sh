@@ -11,10 +11,24 @@ SSH_PORT="${1:-${SSH_PORT:-2245}}"
 
 echo "==> [12] Installing CrowdSec Security Engine & nftables Firewall Bouncer..."
 
-# 1. Add official CrowdSec APT repository if not already configured
+# 1. Add official CrowdSec APT repository explicitly with signed-by keyring (no curl | bash)
 if ! ls /etc/apt/sources.list.d/*crowdsec* >/dev/null 2>&1; then
-    echo "==> [12] Configuring official CrowdSec APT repository..."
-    curl -fsSL https://install.crowdsec.net | bash
+    echo "==> [12] Configuring official CrowdSec APT repository (verified signed-by keyring)..."
+    . /etc/os-release
+    CS_DISTRO="${ID:-debian}"
+    if [[ "${CS_DISTRO}" != "ubuntu" ]]; then
+        CS_DISTRO="debian"
+    fi
+    CS_CODENAME="${VERSION_CODENAME:-bookworm}"
+    install -m 0755 -d /etc/apt/keyrings
+    CS_KEY_TMP="$(mktemp)"
+    curl -fsSL "https://packagecloud.io/crowdsec/crowdsec/gpgkey" -o "${CS_KEY_TMP}"
+    gpg --dearmor --yes -o /etc/apt/keyrings/crowdsec.gpg "${CS_KEY_TMP}"
+    rm -f "${CS_KEY_TMP}"
+    chmod 0644 /etc/apt/keyrings/crowdsec.gpg
+    cat <<EOF > /etc/apt/sources.list.d/crowdsec_crowdsec.list
+deb [signed-by=/etc/apt/keyrings/crowdsec.gpg] https://packagecloud.io/crowdsec/crowdsec/${CS_DISTRO} ${CS_CODENAME} main
+EOF
 fi
 
 apt-get update -qq
@@ -35,25 +49,41 @@ for col in \
 done
 cscli parsers install crowdsecurity/whitelists >/dev/null 2>&1 || true
 
-# 3. Configure log acquisitions (avoid duplicating ssh.service if already present in acquis.yaml)
-echo "==> [12] Configuring CrowdSec acquisitions for SSH and Caddy..."
+# 3. Configure log acquisitions (covers BOTH ssh.service AND Debian 12/13 socket-activated ssh.socket / sshd-session)
+echo "==> [12] Configuring CrowdSec acquisitions for SSH (service + socket) and Caddy..."
 mkdir -p /etc/crowdsec/acquis.d
 
-if ! grep -rq "ssh.service" /etc/crowdsec/acquis.yaml /etc/crowdsec/acquis.d/ 2>/dev/null; then
-    cat <<'EOF' > /etc/crowdsec/acquis.d/lamo-sshd.yaml
+cat <<'EOF' > /etc/crowdsec/acquis.d/lamo-sshd.yaml
 source: journalctl
 journalctl_filter:
   - "_SYSTEMD_UNIT=ssh.service"
+  - "_SYSTEMD_UNIT=ssh.socket"
+  - "SYSLOG_IDENTIFIER=sshd"
+  - "SYSLOG_IDENTIFIER=sshd-session"
 labels:
   type: syslog
 EOF
-fi
 
 cat <<'EOF' > /etc/crowdsec/acquis.d/lamo-caddy.yaml
 filenames:
   - /opt/apps/gateway/logs/*-access.log
 labels:
   type: caddy
+EOF
+
+# Ensure private/loopback/management CIDRs are whitelisted so poisoned logs cannot cause host self-lockout
+mkdir -p /etc/crowdsec/parsers/s02-enrich
+cat <<'EOF' > /etc/crowdsec/parsers/s02-enrich/lamo-private-whitelist.yaml
+name: lamo/private-whitelist
+description: "Prevent self-lockout and RFC1918/loopback bans from log poisoning"
+whitelist:
+  reason: "Private/loopback management addresses"
+  cidr:
+    - "127.0.0.0/8"
+    - "::1/128"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
 EOF
 
 # 4. Configure escalating long-term bans (24h base, escalating +24h per repeat offense)
@@ -141,12 +171,12 @@ if [[ -f "${BOUNCER_CFG}" ]]; then
         echo "==> [12] Registering firewall bouncer API key with CrowdSec LAPI..."
         cscli bouncers delete lamo-firewall-bouncer >/dev/null 2>&1 || true
         NEW_BOUNCER_KEY=$(cscli bouncers add lamo-firewall-bouncer -o raw)
-        python3 - "${BOUNCER_CFG}" "${NEW_BOUNCER_KEY}" <<'PYEOF'
-import sys, re
+        NEW_BOUNCER_KEY="${NEW_BOUNCER_KEY}" python3 - "${BOUNCER_CFG}" <<'PYEOF'
+import os, sys, re
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
-key = sys.argv[2].strip()
+key = os.environ.get("NEW_BOUNCER_KEY", "").strip()
 text = cfg_path.read_text()
 if re.search(r"(?m)^api_key:", text):
     text = re.sub(r"(?m)^api_key:.*$", f"api_key: {key}", text)

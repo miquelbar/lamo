@@ -7,6 +7,10 @@ set -euo pipefail
 # - Tunes kernel memory sysctl policies: swappiness, cache pressure, panic_on_oom=0
 
 SWAP_SIZE_GB="${1:-2}"
+if [[ ! "${SWAP_SIZE_GB}" =~ ^[1-9][0-9]*$ ]] || [ "${SWAP_SIZE_GB}" -gt 256 ]; then
+    echo "ERROR: Invalid SWAP_SIZE_GB '${SWAP_SIZE_GB}'. Must be an integer between 1 and 256." >&2
+    exit 1
+fi
 
 echo "=================================================================="
 echo " ==> [11] Configuring Swap & Kernel Memory Policies (${SWAP_SIZE_GB} GB)"

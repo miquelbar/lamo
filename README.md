@@ -539,7 +539,7 @@ To keep secrets secure and prevent applications from reading credentials from ne
 
 ### Managed credentials and wildcard TLS
 
-Use node-encrypted credentials for application keyrings and gateway DNS tokens. The values live in root-only, host-bound systemd credentials. Bover materializes them to `/run/bover/credentials` at boot. Back up the host key separately when planning recovery to another node. Application credentials are exposed as read-only files owned by the application UID, and gateway DNS credentials are available only to Caddy and node administrators.
+Use node-encrypted credentials for application keyrings and gateway DNS tokens. The values live in root-only, host-bound systemd credentials. Bover materializes them to `/run/bover/credentials` at boot. Application credentials are exposed as read-only files owned by the application UID, and gateway DNS credentials are available only to Caddy and node administrators.
 
 ```bash
 ./lamo -n my-node node update
@@ -548,6 +548,18 @@ Use node-encrypted credentials for application keyrings and gateway DNS tokens. 
 ./lamo -n my-node node secret set gateway my-app-dns --prompt
 ./lamo -n my-node node secret status gateway my-app-dns
 ```
+
+For recovery on a replacement node, use a portable encrypted backup. Install `age` with native post-quantum support on the source node and on the machine that runs the restore. Generate the age recovery identity off-node, keep it separate from the archive and give Lamo only the public recipient for backup.
+
+```bash
+./lamo -n my-node node secret backup my-app app-keyring \
+  --recipient "$RECOVERY_RECIPIENT" --output /secure-export/app-keyring.age
+
+./lamo -n replacement node secret restore my-app app-keyring \
+  --identity /offline/recovery.identity --archive /secure-export/app-keyring.age
+```
+
+Backup encrypts on the source node and creates an archive with mode `0600` without replacing existing files. Restore authenticates the complete archive before sending the secret over SSH. Bover binds the restored secret to the replacement node and refuses to replace an existing credential. Restore the application configuration separately, including any identifier for the active encryption key.
 
 Add the secret references and DNS provider to your `app.json`:
 

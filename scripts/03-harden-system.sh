@@ -93,47 +93,44 @@ cat <<'EOF' > /etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf
 OnSuccess=bover-upgrades-notify.service
 EOF
 
-# Grant 'bover' read-only access to /var/log/unattended-upgrades via 'adm' group if user exists
-if id bover >/dev/null 2>&1; then
-    usermod -aG adm bover 2>/dev/null || true
-fi
+# Do NOT add 'bover' to 'adm' (keeps /var/log/sudo.log restricted to root:adm)
 
 # Ensure systemd timer units for unattended upgrades are enabled
 systemctl daemon-reload 2>/dev/null || true
 systemctl enable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
 
-echo "==> [03] Installing Trivy vulnerability scanner (app & container CVE auditor)..."
+echo "==> [03] Installing Trivy vulnerability scanner (pinned release with SHA-256 verification)..."
 if ! command -v trivy >/dev/null 2>&1; then
-    TRIVY_INSTALLED=false
+    TRIVY_VERSION="0.58.1"
     ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
     TRIVY_ARCH="64bit"
     if [[ "${ARCH}" == "arm64" ]]; then
         TRIVY_ARCH="ARM64"
     fi
+    TRIVY_TARBALL="trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz"
+    TRIVY_BASE="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
     TRIVY_TMP="$(mktemp -d)"
-    if curl -fsSL "https://github.com/aquasecurity/trivy/releases/latest/download/trivy_Linux-${TRIVY_ARCH}.tar.gz" -o "${TRIVY_TMP}/trivy.tar.gz" 2>/dev/null; then
-        if tar -xzf "${TRIVY_TMP}/trivy.tar.gz" -C "${TRIVY_TMP}" trivy 2>/dev/null && [[ -f "${TRIVY_TMP}/trivy" ]]; then
-            install -m 0755 "${TRIVY_TMP}/trivy" /usr/local/bin/trivy
-            TRIVY_INSTALLED=true
+    trap 'rm -rf "${TRIVY_TMP}"' RETURN 2>/dev/null || true
+    if curl -fsSL "${TRIVY_BASE}/${TRIVY_TARBALL}" -o "${TRIVY_TMP}/${TRIVY_TARBALL}" 2>/dev/null \
+        && curl -fsSL "${TRIVY_BASE}/trivy_${TRIVY_VERSION}_checksums.txt" -o "${TRIVY_TMP}/checksums.txt" 2>/dev/null; then
+        EXPECTED_SHA="$(awk -v f="${TRIVY_TARBALL}" '$2 == f {print $1; exit}' "${TRIVY_TMP}/checksums.txt")"
+        ACTUAL_SHA="$(sha256sum "${TRIVY_TMP}/${TRIVY_TARBALL}" | awk '{print $1}')"
+        if [[ -n "${EXPECTED_SHA}" && "${EXPECTED_SHA}" == "${ACTUAL_SHA}" ]]; then
+            if tar -xzf "${TRIVY_TMP}/${TRIVY_TARBALL}" -C "${TRIVY_TMP}" trivy 2>/dev/null && [[ -f "${TRIVY_TMP}/trivy" ]]; then
+                install -m 0755 "${TRIVY_TMP}/trivy" /usr/local/bin/trivy
+            fi
+        else
+            echo "WARNING: Trivy SHA-256 verification failed (expected=${EXPECTED_SHA:-none} actual=${ACTUAL_SHA:-none}); skipping install." >&2
         fi
     fi
     rm -rf "${TRIVY_TMP}"
-
-    if [[ "${TRIVY_INSTALLED}" != "true" ]]; then
-        mkdir -p /etc/apt/keyrings
-        if curl -fsSL https://aquasecurity.github.io/trivy-repo/deb/public.key 2>/dev/null | gpg --dearmor -o /etc/apt/keyrings/trivy.gpg 2>/dev/null; then
-            echo "deb [signed-by=/etc/apt/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" > /etc/apt/sources.list.d/trivy.list
-            apt-get update -qq 2>/dev/null || true
-            apt-get install -y -qq trivy 2>/dev/null || true
-        fi
-    fi
 fi
 
 echo "==> [03] Configuring Fail2ban Telegram action and jail for SSH port ${SSH_PORT}..."
 mkdir -p /etc/fail2ban/action.d
 cat <<'EOF' > /etc/fail2ban/action.d/bover-telegram.conf
 [Definition]
-actionban = if [ -x /usr/local/bin/bover ]; then MSG=$(printf "🛡️ <b>ES BOVER · DEFENSA PERIMETRAL</b>\n<i>IP bloqueada por fuerza bruta (Fail2ban)</i>\n\n🖥️  <b>Nodo:</b> <code>$(hostname 2>/dev/null || echo server)</code>\n🎯 <b>IP Atacante:</b> <code><ip></code>\n🚪 <b>Servicio:</b> SSH (Puerto <code><port></code>)\n❌ <b>Intentos fallidos:</b> <failures> intentos consecutivos\n⏳ <b>Sanción:</b> Bloqueo total durante <code>2 horas</code>\n\n<blockquote>🛡️ <b>Mitigación:</b> Tráfico descartado por iptables. Tu servidor permanece protegido.</blockquote>\n\n<i>Es Bover Guardian :: Fail2ban Shield</i>"); sudo -u bover /usr/local/bin/bover telegram --send "$MSG" >/dev/null 2>&1 || true; fi
+actionban = if [ -x /usr/local/bin/bover ]; then HOST="$(hostname 2>/dev/null || echo server)"; MSG=$(printf '🛡️ <b>ES BOVER · DEFENSA PERIMETRAL</b>\n<i>IP bloqueada por fuerza bruta (Fail2ban)</i>\n\n🖥️  <b>Nodo:</b> <code>%s</code>\n🎯 <b>IP Atacante:</b> <code>%s</code>\n🚪 <b>Servicio:</b> SSH (Puerto <code>%s</code>)\n❌ <b>Intentos fallidos:</b> %s intentos consecutivos\n⏳ <b>Sanción:</b> Bloqueo total durante <code>2 horas</code>\n\n<blockquote>🛡️ <b>Mitigación:</b> Tráfico descartado por iptables. Tu servidor permanece protegido.</blockquote>\n\n<i>Es Bover Guardian :: Fail2ban Shield</i>' "${HOST}" '<ip>' '<port>' '<failures>'); runuser -u bover -- /usr/local/bin/bover telegram --send "$MSG" >/dev/null 2>&1 || true; fi
 actionunban =
 EOF
 
@@ -163,9 +160,9 @@ RuntimeMaxUse=50M
 EOF
 systemctl restart systemd-journald 2>/dev/null || true
 
-echo "==> [03] Configuring user command audit logging (authpriv & /var/log/user-activity.log)..."
+echo "==> [03] Configuring user command audit logging (syslog authpriv, no world-readable 0666 log)..."
 cat <<'EOF' > /etc/profile.d/99-audit-commands.sh
-# User session command audit logging to syslog and /var/log/user-activity.log
+# User session command audit logging to root:adm syslog/journald (authpriv)
 export HISTTIMEFORMAT="%F %T "
 export HISTCONTROL=""
 export HISTIGNORE=""
@@ -173,24 +170,25 @@ shopt -s histappend 2>/dev/null || true
 
 log_user_command() {
     local exit_code="$?"
-    local cmd="$(history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[ ]*//')"
+    local cmd
+    cmd="$(history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[ ]*//')"
     if [[ -n "${cmd}" ]] && [[ "${cmd}" != "${LAST_LOGGED_CMD:-}" ]]; then
-        local user_id="$(id -un 2>/dev/null || echo unknown)"
-        local user_uid="$(id -u 2>/dev/null || echo 0)"
-        local term="$(tty 2>/dev/null || echo notty)"
-        local entry="[$(date '+%Y-%m-%d %H:%M:%S')] [user=${user_id} uid=${user_uid} tty=${term} pwd=${PWD} exit=${exit_code}] ${cmd}"
-        echo "${entry}" >> /var/log/user-activity.log 2>/dev/null || true
+        local user_id user_uid term
+        user_id="$(id -un 2>/dev/null || echo unknown)"
+        user_uid="$(id -u 2>/dev/null || echo 0)"
+        term="$(tty 2>/dev/null || echo notty)"
         logger -p authpriv.notice -t "user-activity" "[user=${user_id} uid=${user_uid} tty=${term} pwd=${PWD} exit=${exit_code}] ${cmd}" 2>/dev/null || true
         LAST_LOGGED_CMD="${cmd}"
     fi
 }
-PROMPT_COMMAND="log_user_command; ${PROMPT_COMMAND:-:}"
+PROMPT_COMMAND="log_user_command${PROMPT_COMMAND:+; ${PROMPT_COMMAND}}"
 EOF
 chmod 644 /etc/profile.d/99-audit-commands.sh
-touch /var/log/user-activity.log
-chattr -a /var/log/user-activity.log 2>/dev/null || true
-chmod 0666 /var/log/user-activity.log
-chattr +a /var/log/user-activity.log 2>/dev/null || true
+if [[ -f /var/log/user-activity.log ]]; then
+    chattr -a /var/log/user-activity.log 2>/dev/null || true
+    chown root:adm /var/log/user-activity.log 2>/dev/null || true
+    chmod 0640 /var/log/user-activity.log
+fi
 
 echo "==> [03] Configuring Sudoers command execution audit log..."
 cat <<'EOF' > /etc/sudoers.d/90-sudo-audit

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0b0e14">
     <title>Lamo — Zero-dependency multi-server PaaS &amp; VPS hardening</title>
-    <meta name="description" content="Provision and harden Debian &amp; Ubuntu VPS nodes from your workstation, then ship containerized apps with zero-downtime Blue/Green deploys, Caddy TLS, CrowdSec IPS, and encrypted backups.">
+    <meta name="description" content="Harden Debian &amp; Ubuntu VPS nodes with hybrid post-quantum SSH, automatic Caddy TLS, CrowdSec IPS, and encrypted backups. Deploy containers without downtime.">
     <link rel="canonical" href="https://miquelbar.github.io/lamo/">
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="Lamo">
@@ -149,7 +149,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                             <ul>
                                 <li>Zero external dependencies — pure Python 3.11+ standard library</li>
                                 <li>Idempotent 12-step provisioning pipeline with config drift tracking</li>
-                                <li>Safe live SSH port and key migration (Ed25519, RSA, or ECDSA)</li>
+                                <li>Safe live SSH port and key migration, including hybrid ML-DSA-44/Ed25519 login keys with OpenSSH 10.6+</li>
                             </ul>
                         </div>
                     </article>
@@ -181,7 +181,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
             <dl class="details">
                 <div>
                     <dt>Zero-lockout SSH controls</dt>
-                    <dd>Public-key-only authentication with Post-Quantum KEX, custom high-range ports, and 3-phase dual-port migration with automatic rollback if a firewall blocks the new port.</dd>
+                    <dd>Lamo enables hybrid post-quantum SSH key exchange (ML-KEM-768 or sntrup761, each paired with X25519) when the server supports it. The client must support a common hybrid method, and classical algorithms remain available for older clients. Public-key-only login and three-phase port migration with automatic rollback help prevent lockouts.</dd>
                 </div>
                 <div>
                     <dt>CrowdSec IPS &amp; Fail2ban</dt>
@@ -193,11 +193,12 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                 </div>
                 <div>
                     <dt>Zero-downtime Caddy ALB</dt>
-                    <dd>Automatic Let's Encrypt TLS 1.3 and HTTP/3 (QUIC). Builds into the idle slot, runs live HTTP health probes, and reloads routes without dropping active requests.</dd>
+                    <dd>Automatic Let's Encrypt certificates and HTTP/3 (QUIC). Caddy uses Go's default TLS groups, so compatible builds and clients can negotiate hybrid X25519 + ML-KEM-768 for TLS 1.3 key exchange. Builds go to the idle slot and pass live health probes before Caddy switches routes.</dd>
                 </div>
                 <div>
                     <dt>Verified encrypted backups</dt>
                     <dd>Daily hot backups to Cloudflare R2 or S3 with sandboxed SQLite <code>PRAGMA integrity_check</code> verification, 3-attempt hourly retries, and rolling local retention.</dd>
+                    <dd>For post-quantum credential recovery, portable exports use a native hybrid <code>age1pq1</code> recipient (X25519 + ML-KEM-768). Keep the recovery identity off-node.</dd>
                 </div>
                 <div>
                     <dt>Autonomous node watchdogs</dt>

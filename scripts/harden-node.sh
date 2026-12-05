@@ -224,11 +224,115 @@ for ssh_cfg in /etc/ssh/sshd_config.d/99-hardening.conf /etc/ssh/sshd_config.d/9
         fi
     fi
 done
-if [[ -f /etc/pam.d/sshd ]] && [[ -x /usr/local/bin/bover-ssh-alert ]] && ! grep -q "/usr/local/bin/bover-ssh-alert" /etc/pam.d/sshd; then
-    log_action "Hook /usr/local/bin/bover-ssh-alert via pam_exec in /etc/pam.d/sshd and remove /etc/ssh/sshrc"
-    if [[ "${DRY_RUN}" != "1" ]]; then
-        echo "session optional pam_exec.so seteuid /usr/local/bin/bover-ssh-alert" >> /etc/pam.d/sshd
-        rm -f /etc/ssh/sshrc
+if [[ -f /etc/pam.d/sshd ]] && [[ -x /usr/local/bin/bover-ssh-alert ]]; then
+    if ! grep -q '_PID=' /usr/local/bin/bover-ssh-alert 2>/dev/null || ! grep -q 'PAM_TYPE' /usr/local/bin/bover-ssh-alert 2>/dev/null; then
+        log_action "Update /usr/local/bin/bover-ssh-alert for PAM open_session and sshd PID fingerprint verification"
+        if [[ "${DRY_RUN}" != "1" ]]; then
+            cat <<'EOF' > /usr/local/bin/bover-ssh-alert
+#!/usr/bin/env bash
+# Managed by provisioning scripts - Smart SSH Intrusion Alert Hook (invoked via pam_exec as root)
+set -u
+
+# When invoked via pam_exec, only alert on session open (ignore close_session)
+if [ -n "${PAM_TYPE:-}" ] && [ "${PAM_TYPE}" != "open_session" ]; then
+    exit 0
+fi
+
+USER_NAME="${PAM_USER:-${USER:-unknown}}"
+CLIENT_IP="${PAM_RHOST:-$(echo "${SSH_CONNECTION:-}" | awk '{print $1}')}"
+CLIENT_PORT="$(echo "${SSH_CONNECTION:-}" | awk '{print $2}')"
+HOSTNAME="$(hostname 2>/dev/null || echo "server")"
+
+FP=""
+USER_HOME="$(getent passwd "${USER_NAME}" 2>/dev/null | cut -d: -f6 || true)"
+USER_KEYS="${USER_HOME:-/home/${USER_NAME}}/.ssh/authorized_keys"
+TRUSTED=false
+
+if [ -n "${SSH_USER_AUTH:-}" ] && [ -f "${SSH_USER_AUTH}" ]; then
+    KEY_BLOB="$(awk '/^publickey / {print $3; exit}' "${SSH_USER_AUTH}" 2>/dev/null || true)"
+    if [ -n "${KEY_BLOB}" ] && [ -f "${USER_KEYS}" ]; then
+        if awk -v kb="${KEY_BLOB}" '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == kb) { found = 1; exit 0 }
+                }
+            }
+            END { exit(found ? 0 : 1) }
+        ' "${USER_KEYS}" 2>/dev/null; then
+            TRUSTED=true
+            FP="verified-key"
+        fi
+    fi
+    if [ "${TRUSTED}" = "false" ]; then
+        FP="$(sed 's/^publickey //' "${SSH_USER_AUTH}" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
+    fi
+fi
+
+# Under pam_exec, OpenSSH has not yet exported SSH_USER_AUTH; extract the exact
+# sshd-authenticated SHA256 fingerprint logged by our parent sshd process ($PPID)
+if [ "${TRUSTED}" = "false" ] && [ -z "${FP}" ] && command -v journalctl >/dev/null 2>&1; then
+    ACCEPTED_LINE="$(journalctl -n 20 --no-pager "_PID=${PPID}" -o cat 2>/dev/null | grep -E "Accepted publickey for ${USER_NAME} from " | tail -n1 || true)"
+    if [ -z "${ACCEPTED_LINE}" ] && [ -n "${CLIENT_IP}" ]; then
+        ACCEPTED_LINE="$(journalctl --since "-10 seconds" --no-pager -t sshd -t sshd-session -o cat 2>/dev/null | grep -E "Accepted publickey for ${USER_NAME} from ${CLIENT_IP} " | tail -n1 || true)"
+    fi
+    if [ -n "${ACCEPTED_LINE}" ]; then
+        FP="$(printf '%s\n' "${ACCEPTED_LINE}" | grep -oE 'SHA256:[A-Za-z0-9+/=]+' | tail -n1 || true)"
+    fi
+fi
+
+# Compare fingerprint strictly against non-comment entries in authorized_keys
+if [ "${TRUSTED}" = "false" ] && [ -n "${FP}" ] && [ -f "${USER_KEYS}" ]; then
+    while IFS= read -r line || [ -n "${line}" ]; do
+        line="$(echo "${line}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [ -n "${line}" ]; then
+            case "${line}" in
+                \#*) ;; # skip comment
+                *)
+                    line_fp="$(printf '%s\n' "${line}" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)"
+                    if [ -n "${line_fp}" ] && [ "${line_fp}" = "${FP}" ]; then
+                        TRUSTED=true
+                        break
+                    fi
+                    ;;
+            esac
+        fi
+    done < "${USER_KEYS}"
+fi
+
+logger -p authpriv.notice -t "ssh-auth-check" "user=${USER_NAME} ip=${CLIENT_IP} fp=${FP} trusted=${TRUSTED}"
+
+if [ "${TRUSTED}" = "true" ]; then
+    exit 0
+fi
+
+ALERT_MSG="🛡️ <b>ES BOVER · ALERTA DE SEGURIDAD</b>
+<i>Intrusión SSH no autorizada detectada</i>
+
+🖥️  <b>Nodo:</b> <code>${HOSTNAME}</code>
+👤 <b>Usuario:</b> <code>${USER_NAME}</code>
+🌐 <b>IP Origen:</b> <code>${CLIENT_IP}${CLIENT_PORT:+:${CLIENT_PORT}}</code>
+🔑 <b>Huella SSH:</b> <code>${FP:-desconocida}</code>
+⏱️ <b>Fecha:</b> <code>$(date '+%Y-%m-%d %H:%M:%S %Z')</code>
+
+<blockquote>⚠️ <b>Aviso:</b> Se ha iniciado una sesión con una clave SSH ajena al registro autorizado. Comprueba las sesiones activas de inmediato.</blockquote>
+
+<i>Es Bover Guardian :: Security Engine</i>"
+
+if [ -x /usr/local/bin/bover ]; then
+    runuser -u bover -- /usr/local/bin/bover telegram --send "${ALERT_MSG}" >/dev/null 2>&1 || true
+fi
+EOF
+            chmod 0755 /usr/local/bin/bover-ssh-alert
+            chown root:root /usr/local/bin/bover-ssh-alert
+        fi
+    fi
+    if ! grep -q "/usr/local/bin/bover-ssh-alert" /etc/pam.d/sshd; then
+        log_action "Hook /usr/local/bin/bover-ssh-alert via pam_exec in /etc/pam.d/sshd and remove /etc/ssh/sshrc"
+        if [[ "${DRY_RUN}" != "1" ]]; then
+            echo "session optional pam_exec.so seteuid /usr/local/bin/bover-ssh-alert" >> /etc/pam.d/sshd
+            rm -f /etc/ssh/sshrc
+        fi
     fi
 fi
 if [[ "${SSH_CHANGED}" == "1" && "${DRY_RUN}" != "1" ]]; then

@@ -2307,6 +2307,8 @@ services:
         s02 = (scripts_dir / "02-harden-ssh.sh").read_text()
         self.assertIn("PermitUserRC no", s02)
         self.assertIn("pam_exec.so seteuid", s02)
+        self.assertIn("PAM_TYPE", s02)
+        self.assertIn("_PID=${PPID}", s02)
         self.assertIn("runuser -u bover", s02)
 
         # 03-harden-system.sh: no adm group for bover, no 0666 log, Trivy SHA-256 verification

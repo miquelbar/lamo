@@ -10,6 +10,7 @@ if [[ "$(uname -s)" != Linux || "${EUID}" != 0 || -e /opt/apps || -L /opt/apps |
 fi
 
 export LC_ALL=C
+export XDG_CONFIG_HOME=/opt/apps/.config
 groupadd bover
 useradd -g bover -d /opt/apps bover
 useradd -G bover -d /opt/apps/demo app_demo
@@ -45,7 +46,8 @@ object_bucket="$app/.git/objects/${expected:0:2}"
 mkdir -p "$object_bucket" "$app/data" /opt/apps/outside
 ln -s /opt/apps/outside "$app/.git/objects/outside"
 chown -R app_demo:bover "$app" /opt/apps/outside
-chmod 0755 "$object_bucket" /opt/apps/outside
+chmod 2755 "$object_bucket"
+chmod 0755 /opt/apps/outside
 chmod 0700 "$app/data"
 chmod 0770 "$app"
 chmod 0664 "$app/.git/FETCH_HEAD"
@@ -71,10 +73,11 @@ PY
 
 sync_checkout
 test "$(git_as_bover -C "$app" rev-parse HEAD)" = "$expected"
-test "$(stat -c %a "$object_bucket")" = 750
+test "$(stat -c %a "$object_bucket")" = 2750
 
 # Older checkouts can also leave this in-place file writable only by the app user.
 commit "Another update"
+chown app_demo:bover "$app/.git/FETCH_HEAD"
 chmod 0644 "$app/.git/FETCH_HEAD"
 sync_checkout
 test "$(stat -c %a "$app/.git/FETCH_HEAD")" = 640
@@ -84,6 +87,7 @@ test "$(stat -c %a /opt/apps/outside)" = 755
 runuser -u bover -- sh -c 'printf "%s\n" "new-source" > "$1/web/src/view.txt"' -- "$upstream"
 git_as_bover -C "$upstream" add web/src/view.txt
 commit "Update tracked source"
+chown app_demo:bover "$app/web/src"
 chmod 0755 "$app/web/src"
 mkdir -p "$app/scratch"
 chown app_demo:bover "$app/scratch"

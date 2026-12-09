@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Security-CIS_Hardened-gold" alt="CIS Hardened" />
 </p>
 
-Reproducible server provisioning, CIS-aligned kernel/SSH hardening, and zero-downtime Blue/Green multi-server orchestration for Linux infrastructure (**Debian 13 Trixie**). Provision and harden VPS nodes from scratch and manage containerized applications, TLS routing, encrypted secrets, and per-project cron jobs from your workstation without heavyweight third-party agents.
+Reproducible server provisioning, CIS-aligned kernel/SSH hardening, and zero-downtime Blue/Green multi-server orchestration for Linux infrastructure (**Debian 13 Trixie**). Provision and harden VPS nodes from scratch and manage containerized applications, TLS routing, encrypted secrets, [encrypted data volumes](#15e-encrypted-application-data-volumes-luks2), and per-project cron jobs from your workstation without heavyweight third-party agents.
 
 ---
 
@@ -85,7 +85,7 @@ The platform is organized into two complementary components inspired by 19th-cen
 
 ### D. Repository Isolation with GitHub Deploy Keys
 To prevent giving your entire GitHub account access to the server:
-* `05-setup-deploy-keys.sh` and `lamo add` generate **independent ed25519 SSH keys per repository** (e.g. `id_deploy_app1`, `id_deploy_app2`).
+* `05-setup-deploy-keys.sh` and `lamo app add` generate **independent ed25519 SSH keys per repository** (e.g. `id_deploy_app1`, `id_deploy_app2`).
 * Each key is added to GitHub as a **Read-Only Deploy Key** specifically for that repository.
 * If a server is ever compromised, the attacker has **zero access to your personal GitHub account**, other private repositories, or write permissions.
 * Host aliases are configured in `~/.ssh/config` on the server so `git clone` automatically resolves the right key.
@@ -175,45 +175,32 @@ To prevent giving your entire GitHub account access to the server:
 
 ## 4. Quick Start with `lamo`
 
-### Step 1: Configure Primary Server
-On your Mac, inside the project directory:
+### Provision your first node
+
+Run the setup wizard from macOS or Linux. Have the server address and
+its initial SSH login available.
 
 ```bash
-cp config.env.example config.env
-nano config.env
-```
-Set your server public IP in `SERVER_IP="<SERVER_IP>"`.
-
-### Step 2: Verify SSH Connectivity
-```bash
-./lamo ping
+./lamo setup --init
 ```
 
-### Step 3: Inspect Provisioning State
-Check SHA-256 checksums and module statuses:
-```bash
-./lamo status
-```
+For a registered node, use the same inventory to check connectivity,
+inspect provisioning state, or open a shell:
 
-Apply all pending or changed steps idempotently:
 ```bash
-./lamo setup
-```
-
-### Step 4: Open Secure SSH Session
-Connect directly without manually typing hostnames or ports:
-```bash
-./lamo ssh
+./lamo node ping
+./lamo node status
+./lamo node ssh
 ```
 
 ---
 
-## 5. State Management and Idempotency (`lamo status`)
+## 5. State Management and Idempotency (`lamo node status`)
 
 The platform includes an automated idempotency engine based on SHA-256 checksums recorded remotely in `/etc/node-state.json`:
 
 ```bash
-./lamo status
+./lamo node status
 ```
 
 * **Step States:**
@@ -221,8 +208,8 @@ The platform includes an automated idempotency engine based on SHA-256 checksums
   * `⚠️  CHANGED`: The local script was modified and requires re-execution.
   * `⏳ PENDING`: The step has not yet been executed on the server.
 * **Execution Options:**
-  * `./lamo setup`: Executes **only** pending or changed steps, skipping up-to-date steps in milliseconds.
-  * `./lamo apply --force`: Forces re-execution of all steps regardless of checksums.
+  * `./lamo node setup`: Executes **only** pending or changed steps, skipping up-to-date steps in milliseconds.
+  * `./lamo node apply --force`: Forces re-execution of all steps regardless of checksums.
   * `./lamo step <name>`: Runs an individual provisioning step (e.g. `./lamo step step-swap`).
 
 ---
@@ -344,12 +331,12 @@ The server runtime daemon `bover` (symlinked as `pages`, `lamo`, and `appctl`) a
   ./lamo app config myapp      # Routing, slots, build type & masked/unmasked secrets
   ```
 
-### A. Interactive App Setup Wizard (`lamo add <repo>`)
+### A. Interactive App Setup Wizard (`lamo app add <repo>`)
 
 To add any public or private repository:
 
 ```bash
-./lamo add git@github.com:username/myapp.git
+./lamo app add git@github.com:username/myapp.git
 ```
 
 1. **Automatic Deploy Key Setup:** Generates a dedicated `ed25519` key and configures the host alias in `/opt/apps/.ssh/config`.
@@ -405,7 +392,7 @@ When running `./lamo deploy <app>`:
 
 ### E. Instant Rollback
 ```bash
-./lamo rollback myapp
+./lamo app rollback myapp
 ```
 Immediately updates Caddy routing back to the previous slot and reloads configuration in 0 ms.
 
@@ -446,8 +433,8 @@ To prevent old Docker layers and images from exhausting disk space over time, `b
 
 View deployment history:
 ```bash
-./lamo history            # Global deployment history
-./lamo history myapp      # History for a specific application
+./lamo app history            # Global deployment history
+./lamo app history myapp      # History for a specific application
 ```
 
 ### Telegram Notifications
@@ -479,7 +466,7 @@ was pushed manually. The time window controls when an automatic deployment start
 
 ---
 
-## 11. Storage Monitoring and Historical Differentials (`lamo disk`)
+## 11. Storage Monitoring and Historical Differentials (`lamo app disk`)
 
 For storage-intensive applications with SQLite databases and persistent volumes:
 
@@ -492,13 +479,13 @@ For storage-intensive applications with SQLite databases and persistent volumes:
 * **Host Capacity:** Displays used and free capacity on the root partition (`/`).
 
 ```bash
-./lamo disk               # Global disk usage across all apps
-./lamo disk myapp         # Detailed breakdown for specific application
+./lamo app disk               # Global disk usage across all apps
+./lamo app disk myapp         # Detailed breakdown for specific application
 ```
 
 ---
 
-## 12. HTTP Traffic Analytics in Caddy (`lamo visits`)
+## 12. HTTP Traffic Analytics in Caddy (`lamo app visits`)
 
 Caddy logs incoming HTTP requests to JSON log files rotated per application (`/opt/apps/gateway/logs/<app>-access.log`). `bover` parses these logs in real time:
 
@@ -510,13 +497,13 @@ Caddy logs incoming HTTP requests to JSON log files rotated per application (`/o
 * **Top requested endpoints and transferred bandwidth**.
 
 ```bash
-./lamo visits             # Overview across all applications
-./lamo visits myapp       # Detailed route analysis for specific application
+./lamo app visits             # Overview across all applications
+./lamo app visits myapp       # Detailed route analysis for specific application
 ```
 
 ---
 
-## 13. Environment Variables and Secrets Hierarchy (`lamo env`)
+## 13. Environment Variables and Secrets Hierarchy (`lamo app env`)
 
 To keep secrets secure and prevent applications from reading credentials from neighboring services:
 
@@ -529,10 +516,10 @@ To keep secrets secure and prevent applications from reading credentials from ne
    * **Real Container Isolation:** Each container runs in its own process and mount namespace. No container can mount or inspect files from `/opt/apps/<another_app>`. Application variables override shared variables on name collision.
 
 ```bash
-./lamo env shared                                   # View shared variables
-./lamo env myapp                                    # View merged variables for myapp
-./lamo env myapp --set "JWT_SECRET=key" --set "W=4" # Set secrets
-./lamo env myapp --unset "JWT_SECRET"               # Unset variable
+./lamo app env shared                                   # View shared variables
+./lamo app env myapp                                    # View merged variables for myapp
+./lamo app env myapp --set "JWT_SECRET=key" --set "W=4" # Set secrets
+./lamo app env myapp --unset "JWT_SECRET"               # Unset variable
 ```
 
 ---
@@ -596,7 +583,7 @@ In Docker, two containers cannot bind the same host port (`ports: ["8080:8080"]`
 
 ---
 
-## 15. Safe Application Decommissioning (`lamo remove`)
+## 15. Safe Application Decommissioning (`lamo app remove`)
 
 To decommission an application cleanly without leaving orphaned containers, stale routing, or losing data:
 1. Stops and removes active containers (`blue` and `green`).
@@ -608,9 +595,9 @@ To decommission an application cleanly without leaving orphaned containers, stal
 7. Sends a Telegram confirmation notification with the backup path.
 
 ```bash
-./lamo remove myapp               # Interactive confirmation
-./lamo remove myapp --force       # Non-interactive removal
-./lamo remove myapp --keep-data   # Decommission but preserve data volume
+./lamo app remove myapp               # Interactive confirmation
+./lamo app remove myapp --force       # Non-interactive removal
+./lamo app remove myapp --keep-data   # Decommission but preserve data volume
 ```
 
 ---
@@ -774,12 +761,10 @@ Containerized applications run isolated libraries and base images that standard 
 
 ## 15.E. Encrypted application data volumes (LUKS2)
 
-Lamo includes an optional [systemd template](templates/systemd/bover-boot-volume@.service)
-for opening an existing file-backed LUKS2 volume at boot. On a Docker node,
-systemd runs the unlock before Docker restarts containers. The one-shot
-unit receives a private [systemd credential](https://www.freedesktop.org/software/systemd/man/257/systemd-creds.html),
-mounts the volume with `nodev,nosuid`, and releases the decrypted credential
-when the unit exits. The application gets a bind mount of its data directory.
+Protect individual app bind mounts with file-backed LUKS2. Lamo enrolls a
+separate boot key, installs the volume configuration, and registers the
+bind in the app manifest. systemd unlocks the volume before Docker starts,
+using a host-encrypted credential. Keep an independent recovery key off-node.
 
 ### Manage encrypted volumes with Lamo
 
@@ -819,119 +804,37 @@ safely restarted. Keep both data copies until recovery is verified.
 
 ### Adopt an existing LUKS2 image
 
-Use these manual steps when an existing LUKS2 image needs to be registered
-with Lamo. For new volumes and app data migrations, use
-[`lamo app volume`](#manage-encrypted-volumes-with-lamo) above.
-
-#### Set up the boot unit
-
-The node needs systemd with encrypted credential support and cryptsetup.
-Keep an independently stored, tested recovery key. If the boot unit and
-helper are already present from `lamo node update`, continue with the volume
-configuration.
+Use `adopt` when a LUKS2 image is already mounted at the app's bind
+source. Review the plan, then add `--apply`. Lamo checks that the specified
+image backs the mounted mapper, tests the existing recovery passphrase,
+enrolls a separate boot key, and registers the mount. The current mount,
+data, and recovery key are preserved.
 
 ```bash
-sudo install -D -m 0755 scripts/mount-boot-volume.sh \
-  /usr/local/libexec/bover-mount-boot-volume
-sudo install -m 0644 templates/systemd/bover-boot-volume@.service /etc/systemd/system/
-sudo install -d -m 0700 /etc/bover/volumes
+./lamo app volume adopt example --target /data \
+  --image /var/lib/encrypted-volumes/example.luks --mapper example-data
+./lamo app volume adopt example --target /data \
+  --image /var/lib/encrypted-volumes/example.luks --mapper example-data --apply
 ```
 
-The example uses a volume and app named `example`. From a root Bash shell
-on the node, put the following in `/etc/bover/volumes/example.conf` and set
-its permissions to `0600`. Use canonical absolute paths without symlinks.
+The image must be a private root-owned file on the node. The underlying
+mount directory must be root-owned with mode `000` to prevent the non-root
+container from writing there if automatic unlock fails. For an existing
+binary recovery key, pass `--recovery-key-file` with the path to a private
+root-owned file on the node, then return the key to offline storage.
 
-```ini
-IMAGE=/var/lib/encrypted-volumes/example.luks
-MAPPER=example-data
-MOUNT_POINT=/opt/apps/example/data
-```
-
-Prepare the empty underlying mount point as root-owned with mode `000`
-while unmounted. Set the application's ownership and permissions on the
-filesystem inside LUKS while mounted. This prevents a non-root app from
-writing to the host filesystem if Docker retries it after an unlock failure.
-
-#### Enroll a separate boot key
-
-Run this one-time example in the same root Bash shell. Cryptsetup prompts
-for an existing recovery passphrase to add the new key. For a binary
-recovery key, give cryptsetup the file with `--key-file` from trusted storage.
-The new plaintext key flows through pipes and stays out of persistent files.
-
-```bash
-(
-  set -euo pipefail
-  umask 077
-  image=/var/lib/encrypted-volumes/example.luks
-  credential=/etc/bover/volumes/example.cred
-  test ! -e "$credential"
-
-  stage=$(mktemp -d /run/bover-enroll.XXXXXX)
-  trap 'rm -f -- "$stage/volume-key"; rmdir -- "$stage"' EXIT
-
-  head -c 64 /dev/urandom |
-    systemd-creds encrypt --with-key=host --name=volume-key - "$stage/volume-key"
-  cryptsetup luksAddKey "$image" \
-    <(systemd-creds decrypt --name=volume-key "$stage/volume-key" -)
-  systemd-creds decrypt --name=volume-key "$stage/volume-key" - |
-    cryptsetup open --type luks2 --test-passphrase --key-file - "$image"
-  install -m 0600 "$stage/volume-key" "$credential"
-)
-```
-
-#### Declare encrypted bind mounts in the app manifest
-
-In `app.json`, use `encrypted_volumes` to map each protected host bind
-source to the name of its existing LUKS2 mapper. Keep ordinary bind mounts in
-`volumes` as usual. The example protects only `/data`.
-
-```json
-{
-  "volumes": [
-    "/opt/apps/example/data:/data",
-    "/opt/apps/example/cache:/cache"
-  ],
-  "encrypted_volumes": {
-    "/opt/apps/example/data": "example-data"
-  }
-}
-```
-
-This declaration checks the mount. It does not initialize, migrate, or
-unlock the volume. The host service above handles unlocking. Bover blocks
-its app starts, deployments, restarts, rollbacks, backups, and cron jobs
-when a required source is missing or mounted from a different device.
-Run `./lamo app config example` to see which encrypted binds are mounted or
-blocked. Add `--json` for machine-readable status.
-
-Docker can restart existing containers independently of Bover. Keep the
-underlying mount point inaccessible to the non-root app, as described above.
-For a Bover-managed app, add a drop-in with
-`sudo systemctl edit bover-app@example.service` so the app waits for the
-boot unit and checks that the data directory is mounted.
-
-```ini
-[Unit]
-After=bover-boot-volume@example.service
-ConditionPathIsMountPoint=/opt/apps/example/data
-```
+Lamo adds the selected host path to `encrypted_volumes` in `app.json`.
+Bover checks the mount before starting, deploying, restarting, rolling
+back, running cron, or taking a backup. Use `./lamo app config example --json`
+for machine-readable mount status.
 
 ### Verify boot and recovery
 
-```bash
-sudo systemctl daemon-reload
-sudo systemd-analyze verify bover-boot-volume@example.service
-sudo systemctl enable --now bover-boot-volume@example.service
-findmnt --mountpoint /opt/apps/example/data
-sudo journalctl -b -u bover-boot-volume@example.service
-./lamo app status example
-```
-
-Test the recovery key before a supervised reboot. After the reboot, check
-that the source is `/dev/mapper/example-data`, application data is intact,
-and the public health endpoint responds. The unlock service normally shows
-as inactive after its successful one-shot execution.
+Test the offline recovery key before a supervised reboot. After the reboot,
+check that `./lamo app volume status example` reports `mounted, boot enabled`,
+that `./lamo app status example` shows a healthy app, and that the application
+can read its data. If unlock fails, inspect the boot unit's journal with
+`journalctl -b -u bover-boot-volume@<mapper>.service` on the node.
 
 If automatic unlock fails and the volume is still closed, open it with
 the offline recovery key. The following commands prompt for a recovery
@@ -1016,6 +919,7 @@ make test
 ./lamo app status <app>          # Live container health check & HTTP probe
 ./lamo app stats <app>           # CPU/RAM metrics & historical differential stats
 ./lamo app config <app>          # Inspect app routing, slots and configuration
+./lamo app volume --help         # Create, migrate, adopt or inspect LUKS2 app volumes
 ./lamo app deploy <app>          # Deploy app with git pull, build, and zero downtime
 ./lamo app rollback <app>        # Instant rollback to previous slot
 ./lamo app restart <app>         # Restart active slot with zero downtime
@@ -1041,10 +945,10 @@ make test
 ./lamo app remove <app>          # Decommission and safely remove an application
 
 # Alerts & Notifications
-./lamo telegram configure        # Configure automated Telegram deployment alerts
+./lamo telegram config           # Configure automated Telegram deployment alerts
 ./lamo telegram test             # Dispatch a test notification alert
 
 # Local Development & Testing
-make test                        # Run automated unit test suite (56 tests)
+make test                        # Run automated unit tests
 make clean                       # Clean bytecode, pycache and temporary files
 ```

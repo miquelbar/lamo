@@ -462,6 +462,13 @@ class TestLamoArgparse(unittest.TestCase):
              "sudo -u bover bover volume migrate demo --target /data --size-gib 5", False),
             (["migrate", "demo", "--size-gib", "5", "--apply"],
              "sudo -n /usr/local/bin/bover volume migrate demo --target /data --size-gib 5 --apply", True),
+            (["adopt", "demo", "--image", "/var/lib/volumes/demo.luks", "--mapper", "demo-data"],
+             "sudo -u bover bover volume adopt demo --target /data --image /var/lib/volumes/demo.luks"
+             " --mapper demo-data", False),
+            (["adopt", "demo", "--image", "/var/lib/volumes/demo.luks", "--mapper", "demo-data",
+              "--recovery-key-file", "/root/recovery key", "--apply"],
+             "sudo -n /usr/local/bin/bover volume adopt demo --target /data --image /var/lib/volumes/demo.luks"
+             " --mapper demo-data --recovery-key-file '/root/recovery key' --apply", True),
         ]:
             with (patch("sys.argv", ["lamo", "app", "volume", *values]),
                   patch.object(lamo_mod, "load_base_config", return_value=cfg),

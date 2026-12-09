@@ -44,6 +44,42 @@ class TestVolumeWorkflow(unittest.TestCase):
         self.bover.run_cmd.assert_not_called()
         prompt.assert_not_called()
 
+    def test_adopt_plan_never_touches_node(self):
+        args = SimpleNamespace(app="sample", volume_action="adopt", target="/data",
+                               image="/var/lib/volumes/sample.luks", mapper="sample-data", apply=False)
+        with redirect_stdout(io.StringIO()) as output:
+            bover_volume.manage(self.bover, args)
+        self.assertIn("Plan only", output.getvalue())
+        self.bover.run_cmd.assert_not_called()
+        self.bover.app_volume_lock.assert_not_called()
+
+    def test_adopt_rejects_wrong_mapper_before_key_enrollment(self):
+        args = SimpleNamespace(image="/var/lib/volumes/sample.luks", mapper="other-data")
+        self.bover.is_luks2_mount.return_value = False
+        with patch.object(bover_volume, "private_file"), patch.object(bover_volume, "add_boot_key") as enroll:
+            with self.assertRaisesRegex(ValueError, "must already be mounted"):
+                bover_volume.adopt_volume(self.bover, self.cfg, self.data, [], args)
+        enroll.assert_not_called()
+
+    def test_adopt_wrong_recovery_key_leaves_no_boot_files(self):
+        args = SimpleNamespace(image="/var/lib/volumes/sample.luks", mapper="sample-data", recovery_key_file=None)
+        config = self.app / "config"
+        with (
+            patch.object(bover_volume, "VOLUME_CONFIG", config),
+            patch.object(bover_volume, "private_file"),
+            patch.object(bover_volume, "private_directory", side_effect=lambda path: path.mkdir()),
+            patch.object(bover_volume, "verify_image_mount"),
+            patch.object(bover_volume, "verify_closed_bind"),
+            patch.object(bover_volume, "bind_users"),
+            patch.object(bover_volume.sys.stdin, "isatty", return_value=True),
+            patch.object(bover_volume.getpass, "getpass", return_value="wrong passphrase"),
+            patch.object(bover_volume, "unlock_test", side_effect=ValueError("Invalid passphrase")),
+        ):
+            with self.assertRaisesRegex(ValueError, "Invalid passphrase"):
+                bover_volume.adopt_volume(self.bover, self.cfg, self.data, [], args)
+        self.assertEqual(list(config.iterdir()), [])
+        self.bover.run_cmd.assert_not_called()
+
     def test_rejects_external_and_symlinked_source(self):
         self.data.symlink_to(self.app.parent)
         self.bover.declared_app_volumes.return_value = [f"{self.data}:/data"]

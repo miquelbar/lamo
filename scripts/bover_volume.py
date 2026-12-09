@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,18 +20,24 @@ VOLUME_CONFIG = Path("/etc/bover/volumes")
 def volume_parser(parent, *, name="volume"):
     sub = parent.add_parser(name, help="Provision or inspect encrypted app volumes")
     actions = sub.add_subparsers(dest="volume_action", required=True)
-    for action in ("create", "migrate", "status"):
+    for action in ("create", "migrate", "adopt", "status"):
         command = actions.add_parser(action)
         command.add_argument("app")
         if action == "status":
             continue
         command.add_argument("--target", default="/data", help="App container bind destination")
+        if action == "adopt":
+            command.add_argument("--image", required=True, help="Absolute path of the existing LUKS2 image on the node")
+            command.add_argument("--mapper", required=True, help="Name of the mounted LUKS2 mapper")
+            command.add_argument("--recovery-key-file", help="Private root-owned binary recovery key on the node")
+            command.add_argument("--apply", action="store_true", help="Enroll a boot key and register the mounted volume")
+            continue
         command.add_argument("--size-gib", type=int, required=True)
         if action == "migrate":
             command.add_argument("--apply", action="store_true", help="Execute the migration and stop writers")
 
 
-def volume_plan(b, cfg, target, size_gib, *, migrating):
+def volume_bind(b, cfg, target):
     app_dir = cfg["_app_dir"]
     volumes = b.declared_app_volumes(cfg, app_dir)
     if not volumes and target == "/data" and not cfg.get("volumes") and not cfg.get("data_dir"):
@@ -44,6 +51,11 @@ def volume_plan(b, cfg, target, size_gib, *, migrating):
         raise ValueError("Provisioning requires a direct, app-owned directory without symlinks")
     if os.path.lexists(source) and not source.is_dir():
         raise ValueError("Bind source must be a directory")
+    return source, volumes
+
+
+def volume_plan(b, cfg, target, size_gib, *, migrating):
+    source, volumes = volume_bind(b, cfg, target)
     if str(source) in cfg.get("encrypted_volumes", {}):
         raise ValueError("This bind already has an encrypted volume declaration")
     if size_gib < 1:
@@ -91,11 +103,13 @@ def bind_users(b, app, source):
     return users
 
 
-def enroll_keys(image, secret, credential):
-    """Provide passphrases through pipes and the generated key through a memfd."""
-    key = secrets.token_bytes(64)
-    subprocess.run(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode",
-                    "--key-file", "-", str(image)], input=secret, check=True)
+def unlock_test(image, key):
+    subprocess.run(["cryptsetup", "open", "--test-passphrase", "--key-file", "-", str(image)],
+                   input=key, check=True)
+
+
+def add_boot_key(image, secret, key):
+    """Provide the recovery key through stdin and the new key through a memfd."""
     fd = os.memfd_create("bover-volume-key", os.MFD_CLOEXEC)
     try:
         os.write(fd, key)
@@ -105,13 +119,118 @@ def enroll_keys(image, secret, credential):
                        input=secret, pass_fds=(fd,), check=True)
     finally:
         os.close(fd)
-    for test_key in (key, secret):
-        subprocess.run(["cryptsetup", "open", "--test-passphrase", "--key-file", "-", str(image)],
-                       input=test_key, check=True)
-    subprocess.run(["systemd-creds", "encrypt", "--with-key=host", "--name=volume-key",
-                    "-", str(credential)], input=key, check=True)
-    os.chmod(credential, 0o600)
+    unlock_test(image, key)
+
+
+def save_boot_key(credential, key):
+    with tempfile.TemporaryDirectory(dir=credential.parent) as stage:
+        staged = Path(stage) / "volume-key"
+        subprocess.run(["systemd-creds", "encrypt", "--with-key=host", "--name=volume-key",
+                        "-", str(staged)], input=key, check=True)
+        staged.chmod(0o600)
+        os.link(staged, credential)
+
+
+def enroll_keys(image, secret, credential):
+    subprocess.run(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode",
+                    "--key-file", "-", str(image)], input=secret, check=True)
+    unlock_test(image, secret)
+    key = secrets.token_bytes(64)
+    save_boot_key(credential, key)
+    add_boot_key(image, secret, key)
     return key
+
+
+def private_directory(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.resolve() != directory or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o077:
+        raise ValueError(f"{directory} must be a private root-owned directory")
+
+
+def private_file(path):
+    if (not path.is_absolute() or path.resolve() != path or not path.is_file()
+            or path.stat().st_uid != 0 or path.stat().st_mode & 0o077):
+        raise ValueError(f"{path} must be a private root-owned regular file without symlinks")
+    for parent in path.parents:
+        owner = parent.stat()
+        if owner.st_uid != 0 or owner.st_mode & 0o022:
+            raise ValueError(f"{path} must be under root-owned directories without group or public write access")
+
+
+def verify_image_mount(b, source, mapper, image):
+    if not b.is_luks2_mount(str(source), mapper):
+        raise ValueError("The bind must already be mounted from the specified LUKS2 mapper")
+    device = b.run_cmd(["findmnt", "-rn", "-o", "MAJ:MIN,FSROOT", "--mountpoint", str(source)], capture=True)
+    if not re.fullmatch(r"[0-9]+:[0-9]+ /", device):
+        raise ValueError("Expected the root of exactly one mounted filesystem at the bind source")
+    device = device.split()[0]
+    slaves = list((Path("/sys/dev/block") / device / "slaves").glob("loop*"))
+    if len(slaves) != 1 or Path((slaves[0] / "loop/backing_file").read_text().rstrip("\n")) != image:
+        raise ValueError("The mounted mapper must use the specified loop-backed image")
+
+
+def verify_closed_bind(b, source):
+    with tempfile.TemporaryDirectory(prefix="bover-volume-", dir="/run") as directory:
+        b.run_cmd(["mount", "--bind", str(source.parent), directory])
+        try:
+            underlying = (Path(directory) / source.name).lstat()
+            if underlying.st_uid != 0 or underlying.st_mode & 0o777 or not stat.S_ISDIR(underlying.st_mode):
+                raise ValueError("The unmounted bind directory must be root-owned with mode 000")
+        finally:
+            b.run_cmd(["umount", directory])
+
+
+def adopt_volume(b, cfg, source, volumes, args):
+    image = Path(args.image)
+    mapper = args.mapper
+    private_file(image)
+    verify_image_mount(b, source, mapper, image)
+    verify_closed_bind(b, source)
+    bind_users(b, cfg["name"], source)
+    private_directory(VOLUME_CONFIG)
+    credential = VOLUME_CONFIG / f"{mapper}.cred"
+    settings = VOLUME_CONFIG / f"{mapper}.conf"
+    unit = f"bover-boot-volume@{mapper}.service"
+    expected = f"IMAGE={image}\nMAPPER={mapper}\nMOUNT_POINT={source}\n"
+    if os.path.lexists(settings):
+        private_file(settings)
+        if settings.read_text() != expected:
+            raise ValueError("Existing boot configuration differs; inspect it before adopting")
+    if os.path.lexists(credential):
+        private_file(credential)
+        key = subprocess.check_output(["systemd-creds", "decrypt", "--name=volume-key", str(credential), "-"])
+        if len(key) != 64:
+            raise ValueError("Existing boot credential does not contain a Lamo volume key")
+    else:
+        key = None
+    if key is None or subprocess.run(
+            ["cryptsetup", "open", "--test-passphrase", "--key-file", "-", str(image)],
+            input=key, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        if args.recovery_key_file:
+            recovery = Path(args.recovery_key_file)
+            private_file(recovery)
+            with recovery.open("rb") as stream:
+                secret = stream.read(8193)
+            if not 0 < len(secret) <= 8192:
+                raise ValueError("Recovery key file must contain 1–8192 bytes")
+        else:
+            if not sys.stdin.isatty():
+                raise ValueError("An interactive terminal is required for the existing recovery passphrase")
+            secret = getpass.getpass("Existing offline recovery passphrase: ").encode()
+        unlock_test(image, secret)
+        if key is None:
+            key = secrets.token_bytes(64)
+            save_boot_key(credential, key)
+        add_boot_key(image, secret, key)
+    if not settings.exists():
+        with tempfile.TemporaryDirectory(dir=settings.parent) as stage:
+            staged = Path(stage) / "settings"
+            staged.write_text(expected)
+            staged.chmod(0o600)
+            os.link(staged, settings)
+    b.run_cmd(["systemctl", "enable", "--now", unit])
+    record_manifest(cfg, source, mapper, volumes)
+    print(f"Registered {source} using {mapper}.")
 
 
 def copy_data(b, source, stage):
@@ -194,9 +313,7 @@ def apply_volume(b, cfg, source, mapper, volumes, size_gib, *, migrating):
     if containers and not migrating:
         raise ValueError("Containers are using this bind. Use volume migrate.")
     for directory in (VOLUME_ROOT, VOLUME_CONFIG):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if directory.resolve() != directory or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o077:
-            raise ValueError(f"{directory} must be a private root-owned directory")
+        private_directory(directory)
     unit = f"bover-boot-volume@{mapper}.service"
     device = f"/dev/mapper/{mapper}"
     marker = source.parent / ".bover-volume-maintenance"
@@ -287,6 +404,17 @@ def apply_volume(b, cfg, source, mapper, volumes, size_gib, *, migrating):
         print(f"Original directory preserved in {rollback_dir}.")
 
 
+def verify_tools(tools):
+    if os.geteuid() != 0:
+        raise ValueError("Provisioning requires root")
+    for tool in tools:
+        if not shutil.which(tool):
+            raise ValueError(f"Missing required node tool: {tool}")
+    if not Path("/usr/local/libexec/bover-mount-boot-volume").is_file() or not Path(
+            "/etc/systemd/system/bover-boot-volume@.service").is_file():
+        raise ValueError("Install the current node CLI with lamo node update")
+
+
 def manage(b, args):
     app = b.validate_app_name(args.app)
     cfg = b.load_app_config(app)
@@ -305,21 +433,36 @@ def manage(b, args):
         elif not cfg.get("encrypted_volumes"):
             print("No encrypted bind sources declared.")
         return
+    if args.volume_action == "adopt":
+        source, _ = volume_bind(b, cfg, args.target)
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,126}", args.mapper):
+            raise ValueError("Invalid LUKS2 mapper name")
+        if not Path(args.image).is_absolute() or not all(
+                re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(path)) for path in (args.image, source)):
+            raise ValueError("Use simple absolute image and bind paths without spaces or special characters")
+        print(f"Adopt {source} -> {args.mapper} ({args.image})")
+        if not args.apply:
+            print("Plan only. Apply checks the mount, enrolls a boot key, and registers the bind.")
+            return
+        verify_tools(("cryptsetup", "systemd-creds", "findmnt", "mount", "umount", "systemctl", "docker"))
+        with b.app_volume_lock(app, exclusive=True):
+            cfg = b.load_app_config(app)
+            source, volumes = volume_bind(b, cfg, args.target)
+            if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(source)):
+                raise ValueError("Use a simple absolute bind path without spaces or special characters")
+            current = cfg.get("encrypted_volumes", {}).get(str(source))
+            if current is not None and current != args.mapper:
+                raise ValueError("The bind already declares a different mapper")
+            adopt_volume(b, cfg, source, volumes, args)
+        return
     migrating = args.volume_action == "migrate"
     source, mapper, volumes = volume_plan(b, cfg, args.target, args.size_gib, migrating=migrating)
     print(f"{args.volume_action.title()} {source} -> {mapper} ({args.size_gib} GiB)")
     if migrating and not args.apply:
         print("Plan only. Apply will stop bind users, verify the copy, and preserve the original directory.")
         return
-    if os.geteuid() != 0:
-        raise ValueError("Provisioning requires root")
-    for tool in ("cryptsetup", "systemd-creds", "fallocate", "mkfs.ext4", "findmnt", "mount",
-                 "umount", "systemctl", "docker", *(("rsync",) if migrating else ())):
-        if not shutil.which(tool):
-            raise ValueError(f"Missing required node tool: {tool}")
-    if not Path("/usr/local/libexec/bover-mount-boot-volume").is_file() or not Path(
-            "/etc/systemd/system/bover-boot-volume@.service").is_file():
-        raise ValueError("Install the current node CLI with lamo node update")
+    verify_tools(("cryptsetup", "systemd-creds", "fallocate", "mkfs.ext4", "findmnt", "mount",
+                  "umount", "systemctl", "docker", *(("rsync",) if migrating else ())))
     with b.app_volume_lock(app, exclusive=True):
         cfg = b.load_app_config(app)
         source, mapper, volumes = volume_plan(b, cfg, args.target, args.size_gib, migrating=migrating)

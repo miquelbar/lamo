@@ -60,7 +60,7 @@
         <section class="shell hero">
             <div class="hero-copy">
                 <h1 id="main-heading" tabindex="-1">Harden your VPS fleet, <em>deploy with zero downtime.</em></h1>
-                <p>Lamo provisions Debian &amp; Ubuntu servers from your workstation and pairs with Bover on every node for Blue/Green container deploys, automatic Caddy TLS, CrowdSec blocking, and verified encrypted backups.</p>
+                <p>Lamo provisions Debian &amp; Ubuntu servers from your workstation and pairs with Bover on every node for Blue/Green container deploys, automatic Caddy TLS, CrowdSec blocking, encrypted data volumes, and verified backups.</p>
                 <div class="actions">
                     <a class="button primary" href="#setup">Quick start</a>
                     <a class="button secondary" href="https://github.com/miquelbar/lamo">Source on GitHub</a>
@@ -194,6 +194,11 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                 <div>
                     <dt>Zero-downtime Caddy ALB</dt>
                     <dd>Automatic Let's Encrypt certificates and HTTP/3 (QUIC). Caddy uses Go's default TLS groups, so compatible builds and clients can negotiate hybrid X25519 + ML-KEM-768 for TLS 1.3 key exchange. Builds go to the idle slot and pass live health probes before Caddy switches routes.</dd>
+                </div>
+                <div>
+                    <dt>LUKS2 application volumes</dt>
+                    <dd>Create, migrate, or adopt individual app data mounts with <code>lamo app volume</code>. Lamo manages a separate boot key so systemd can unlock the volume before Docker starts. Keep an offline recovery key. A whole-node snapshot can include the host unlock material.</dd>
+                    <dd><a href="https://github.com/miquelbar/lamo#15e-encrypted-application-data-volumes-luks2">Manage encrypted volumes</a></dd>
                 </div>
                 <div>
                     <dt>Verified encrypted backups</dt>

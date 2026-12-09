@@ -2011,7 +2011,13 @@ def cmd_app_volume(cfg, args):
     command = ["sudo", "-n"] if apply else ["sudo", "-u", "bover"]
     command += ["/usr/local/bin/bover" if apply else "bover", "volume", args.volume_action, name]
     if args.volume_action != "status":
-        command += ["--target", args.target, "--size-gib", str(args.size_gib)]
+        command += ["--target", args.target]
+    if args.volume_action == "adopt":
+        command += ["--image", args.image, "--mapper", args.mapper]
+        if args.recovery_key_file:
+            command += ["--recovery-key-file", args.recovery_key_file]
+    elif args.volume_action != "status":
+        command += ["--size-gib", str(args.size_gib)]
     if getattr(args, "apply", False):
         command.append("--apply")
     result = run_ssh(cfg, shlex.join(command), interactive=apply)

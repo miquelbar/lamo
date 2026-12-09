@@ -813,97 +813,22 @@ retires it.
 If interrupted during cutover, use `volume status` to locate the mapper and
 maintenance marker. Verify the manifest, mounted device, original copy,
 and any writes made after the switch. Restore the original bind or finish
-mounting the encrypted volume using the manual steps below. Remove the
+mounting the encrypted volume using the [recovery steps](#verify-boot-and-recovery). Remove the
 reported marker only once the intended bind is in place and the app can be
 safely restarted. Keep both data copies until recovery is verified.
 
-### Create a LUKS2 data volume
+### Adopt an existing LUKS2 image
 
-Use `cryptsetup` to create the volume. Lamo's `encrypted_volumes` setting
-verifies the resulting mount before it runs the app. This example uses a
-new image file and an ext4 filesystem. Run it in a root Bash shell on the
-target node with `cryptsetup`, `e2fsprogs` and `util-linux` installed. Choose
-a size that leaves room for the data, future growth, and free space on the
-host. Keep the recovery passphrase in a password manager outside the node.
+Use these manual steps when an existing LUKS2 image needs to be registered
+with Lamo. For new volumes and app data migrations, use
+[`lamo app volume`](#manage-encrypted-volumes-with-lamo) above.
 
-The app directory must already exist. For a new app, use an unused mount
-point such as `/opt/apps/example/data`. When migrating existing data, use a
-separate path such as `/opt/apps/example/data-luks` and use that path in the
-remaining boot and manifest configuration.
+#### Set up the boot unit
 
-**Run the format commands only for a new image and its new mapper.**
-`luksFormat` and `mkfs.ext4` overwrite existing headers or filesystems.
-The following example refuses an existing image, mapper, or mount directory.
-
-```bash
-(
-  set -euo pipefail
-  umask 077
-  image=/var/lib/encrypted-volumes/example.luks
-  mapper=example-data
-  mount_point=/opt/apps/example/data
-
-  if [[ -e "$image" || -L "$image" ||
-        -e "/dev/mapper/$mapper" || -L "/dev/mapper/$mapper" ||
-        -e "$mount_point" || -L "$mount_point" ]]; then
-    printf '%s\n' 'Refusing to overwrite an existing image, mapper, or mount point' >&2
-    exit 1
-  fi
-
-  install -d -m 0700 /var/lib/encrypted-volumes
-  mkdir -m 000 -- "$mount_point"
-  (set -o noclobber; : > "$image")
-  fallocate -l 10G -- "$image"
-  cryptsetup luksFormat --type luks2 "$image"
-  cryptsetup open --type luks2 "$image" "$mapper"
-  mkfs.ext4 -L "$mapper" "/dev/mapper/$mapper"
-  mount -o nodev,nosuid -- "/dev/mapper/$mapper" "$mount_point"
-  findmnt --mountpoint "$mount_point"
-)
-```
-
-Set the ownership and permissions that the app's non-root user needs on
-the mounted filesystem. The empty directory underneath remains owned by
-root with mode `000`. Save an encrypted off-node copy of the LUKS header
-and test the recovery passphrase before enrolling an automatic boot key.
-
-### Move existing application data
-
-1. Take a tested backup. During a maintenance window, pause auto-deploy and
-   scheduled jobs for the app, stop both app slots, and confirm that no
-   process is writing to the original directory. For SQLite, stop all
-   writers before copying the database and any accompanying files.
-2. Mount the new image at the separate destination and check the mapper
-   before copying. Use a copy that preserves owners, modes, links, ACLs,
-   and extended attributes. Keep the original directory for rollback.
-
-   ```bash
-   (
-     set -euo pipefail
-     source=$(findmnt -rn --mountpoint /opt/apps/example/data-luks -o SOURCE)
-     test "$source" -ef /dev/mapper/example-data
-     rsync -aHAX --numeric-ids /opt/apps/example/data/ /opt/apps/example/data-luks/
-     rsync -aHAXnc --numeric-ids --itemize-changes \
-       /opt/apps/example/data/ /opt/apps/example/data-luks/
-   )
-   ```
-
-   Review the checksum comparison and test the database or app data on the
-   new mount before switching the bind.
-3. Enroll the boot key, update the bind and `encrypted_volumes` declaration
-   below, and deploy the app. Recreating the container applies the new
-   bind; starting the old container can retain its previous mount.
-   Verify the app and rehearse a reboot. If rollback is needed after
-   accepting writes, preserve those writes before restoring the old bind.
-   Retire the original unencrypted copy according to your retention policy
-   once the new deployment and its backup are verified.
-
-### Install the boot unit
-
-On the target node, run these commands from a checkout. The node needs
-systemd with encrypted credential support, cryptsetup, and an initialized
-LUKS2 image containing a filesystem. Keep an independently stored, tested
-recovery key before enrolling a boot key.
+The node needs systemd with encrypted credential support and cryptsetup.
+Keep an independently stored, tested recovery key. If the boot unit and
+helper are already present from `lamo node update`, continue with the volume
+configuration.
 
 ```bash
 sudo install -D -m 0755 scripts/mount-boot-volume.sh \
@@ -927,7 +852,7 @@ while unmounted. Set the application's ownership and permissions on the
 filesystem inside LUKS while mounted. This prevents a non-root app from
 writing to the host filesystem if Docker retries it after an unlock failure.
 
-### Enroll a separate boot key
+#### Enroll a separate boot key
 
 Run this one-time example in the same root Bash shell. Cryptsetup prompts
 for an existing recovery passphrase to add the new key. For a binary
@@ -955,7 +880,7 @@ The new plaintext key flows through pipes and stays out of persistent files.
 )
 ```
 
-### Declare encrypted bind mounts in the app manifest
+#### Declare encrypted bind mounts in the app manifest
 
 In `app.json`, use `encrypted_volumes` to map each protected host bind
 source to the name of its existing LUKS2 mapper. Keep ordinary bind mounts in

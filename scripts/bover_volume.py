@@ -1,11 +1,13 @@
 """Privileged LUKS2 provisioning for app-owned Docker bind directories."""
 import getpass
 import hashlib
+import html
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -15,12 +17,13 @@ from pathlib import Path
 
 VOLUME_ROOT = Path("/var/lib/bover/volumes")
 VOLUME_CONFIG = Path("/etc/bover/volumes")
+GIB = 1024 ** 3
 
 
 def volume_parser(parent, *, name="volume"):
     sub = parent.add_parser(name, help="Provision or inspect encrypted app volumes")
     actions = sub.add_subparsers(dest="volume_action", required=True)
-    for action in ("create", "migrate", "adopt", "status"):
+    for action in ("create", "migrate", "adopt", "grow", "status"):
         command = actions.add_parser(action)
         command.add_argument("app")
         if action == "status":
@@ -35,6 +38,8 @@ def volume_parser(parent, *, name="volume"):
         command.add_argument("--size-gib", type=int, required=True)
         if action == "migrate":
             command.add_argument("--apply", action="store_true", help="Execute the migration and stop writers")
+        if action == "grow":
+            command.add_argument("--apply", action="store_true", help="Grow the mounted ext4 volume to the total requested size")
 
 
 def volume_bind(b, cfg, target):
@@ -157,16 +162,25 @@ def private_file(path):
             raise ValueError(f"{path} must be under root-owned directories without group or public write access")
 
 
+def mounted_loop(b, source):
+    mounts = b.run_cmd(["findmnt", "-rn", "-o", "MAJ:MIN,FSROOT", "--mountpoint", str(source)], capture=True)
+    if not re.fullmatch(r"[0-9]+:[0-9]+ /", mounts):
+        raise ValueError("Expected the root of exactly one mounted filesystem at the bind source")
+    device = mounts.split()[0]
+    slaves = list((Path("/sys/dev/block") / device / "slaves").glob("loop*"))
+    if len(slaves) != 1 or not re.fullmatch(r"loop[0-9]+", slaves[0].name):
+        raise ValueError("The mounted mapper must use a single loop device")
+    image = Path((slaves[0] / "loop/backing_file").read_text().rstrip("\n"))
+    return Path("/dev") / slaves[0].name, image
+
+
 def verify_image_mount(b, source, mapper, image):
     if not b.is_luks2_mount(str(source), mapper):
         raise ValueError("The bind must already be mounted from the specified LUKS2 mapper")
-    device = b.run_cmd(["findmnt", "-rn", "-o", "MAJ:MIN,FSROOT", "--mountpoint", str(source)], capture=True)
-    if not re.fullmatch(r"[0-9]+:[0-9]+ /", device):
-        raise ValueError("Expected the root of exactly one mounted filesystem at the bind source")
-    device = device.split()[0]
-    slaves = list((Path("/sys/dev/block") / device / "slaves").glob("loop*"))
-    if len(slaves) != 1 or Path((slaves[0] / "loop/backing_file").read_text().rstrip("\n")) != image:
+    loop, backing = mounted_loop(b, source)
+    if backing != image:
         raise ValueError("The mounted mapper must use the specified loop-backed image")
+    return loop
 
 
 def verify_closed_bind(b, source):
@@ -231,6 +245,142 @@ def adopt_volume(b, cfg, source, volumes, args):
     b.run_cmd(["systemctl", "enable", "--now", unit])
     record_manifest(cfg, source, mapper, volumes)
     print(f"Registered {source} using {mapper}.")
+
+
+def grow_volume(b, source, mapper, size):
+    settings = VOLUME_CONFIG / f"{mapper}.conf"
+    credential = VOLUME_CONFIG / f"{mapper}.cred"
+    private_file(settings)
+    private_file(credential)
+    lines = settings.read_text().splitlines()
+    if (len(lines) != 3 or not lines[0].startswith("IMAGE=")
+            or lines[1:] != [f"MAPPER={mapper}", f"MOUNT_POINT={source}"]):
+        raise ValueError("Boot configuration does not match the declared bind")
+    image = Path(lines[0].removeprefix("IMAGE="))
+    private_file(image)
+    loop = verify_image_mount(b, source, mapper, image)
+    if b.run_cmd(["findmnt", "-rn", "-o", "FSTYPE", "--mountpoint", str(source)], capture=True) != "ext4":
+        raise ValueError("Online expansion requires an ext4 filesystem")
+    current = image.stat().st_size
+    if size < current:
+        raise ValueError("Shrinking encrypted volumes is not supported")
+    extra = size - current
+    if extra:
+        available = shutil.disk_usage(image.parent).free
+        if available < extra + GIB:
+            raise ValueError("Not enough free space for expansion while retaining 1 GiB on the host filesystem")
+    loop_sysfs = Path("/sys/class/block") / loop.name
+    if any((loop_sysfs / "loop" / setting).read_text().strip() != "0" for setting in ("offset", "sizelimit")):
+        raise ValueError("Online expansion requires an unrestricted loop device")
+    key = subprocess.check_output(["systemd-creds", "decrypt", "--name=volume-key", str(credential), "-"])
+    unlock_test(image, key)
+    try:
+        if extra:
+            b.run_cmd(["fallocate", "--offset", str(current), "--length", str(extra), str(image)])
+        b.run_cmd(["losetup", "--set-capacity", str(loop)])
+        if int((loop_sysfs / "size").read_text()) * 512 != size:
+            raise OSError("The loop device did not adopt the requested size")
+        subprocess.run(["cryptsetup", "resize", "--key-file", "-", mapper], input=key, check=True)
+        b.run_cmd(["resize2fs", f"/dev/mapper/{mapper}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Expansion did not finish. Retry with the same target size; do not truncate the image.") from exc
+    print(f"Expanded {source} to a {size // GIB} GiB image ({capacity_text(source)}).")
+
+
+def capacity_text(path):
+    usage = filesystem_usage(path)
+    if usage is None:
+        return "capacity unavailable"
+    percent, remaining = usage
+    return f"{percent:.0f}% used, {remaining / GIB:.2f} GiB free"
+
+
+def filesystem_usage(path):
+    try:
+        counts = os.statvfs(path)
+    except OSError:
+        return None
+    used = counts.f_blocks - counts.f_bfree
+    total = used + counts.f_bavail
+    if total > 0:
+        return used * 100 / total, counts.f_bavail * counts.f_frsize
+
+
+def storage_targets(b):
+    roots = [Path("/"), b.APPS_DIR, Path("/var/lib/docker"), Path("/var/lib/containers"), VOLUME_ROOT.parent]
+    encrypted = []
+    mount_targets = None
+    for app, config, cfg in b.iter_valid_app_configs():
+        try:
+            volumes = b.encrypted_volume_states(cfg, b.declared_app_volumes(cfg, config.parent))
+        except (OSError, ValueError):
+            continue
+        for volume in volumes:
+            if not volume["ready"]:
+                continue
+            source = Path(volume["source"])
+            encrypted.append((source, f"{app} encrypted volume {source}"))
+            try:
+                _, backing = mounted_loop(b, source)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+            if backing.is_absolute():
+                # Even when the image directory is private, its filesystem's mount point can be inspected.
+                if mount_targets is None:
+                    try:
+                        mounts = json.loads(b.run_cmd(["findmnt", "--json", "--list", "-o", "TARGET"], capture=True))
+                        mount_targets = [Path(row["target"]) for row in mounts["filesystems"]]
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        mount_targets = []
+                roots.append(max((path for path in mount_targets if path in backing.parents),
+                                 key=lambda path: len(path.parts), default=Path("/")))
+
+    devices = set()
+    for path, label in [(path, f"host filesystem {path}") for path in roots] + encrypted:
+        try:
+            device = path.stat().st_dev
+        except OSError:
+            continue
+        if device not in devices:
+            devices.add(device)
+            yield path, label
+
+
+def storage_alert_level(percent, previous):
+    if percent >= 95:
+        return 2
+    if percent >= 80:
+        return max(1, previous)
+    if percent >= 75:
+        return previous
+    return 0
+
+
+def sample_storage_pressure(b):
+    with b.get_db() as conn:
+        recorded = {path: (level, notified) for path, level, notified in
+                    conn.execute("SELECT path, level, notified FROM storage_alerts")}
+    node = socket.gethostname()
+    for path, label in storage_targets(b):
+        usage = filesystem_usage(path)
+        if usage is None:
+            continue
+        percent, free = usage
+        previous, notified = recorded.get(str(path), (0, 0))
+        level = storage_alert_level(percent, previous)
+        if level == previous == notified:
+            continue
+        status = ("Disk space recovered", "Disk space warning", "Disk space critical")[level]
+        message = f"{status} on {node}: {label} ({percent:.1f}% used, {free / GIB:.2f} GiB free)"
+        if level != previous:
+            print(f"[Storage] {message}", file=sys.stderr)
+        if level != notified and b.send_telegram(html.escape(message)):
+            notified = level
+        with b.get_db() as conn:
+            conn.execute("""
+                INSERT INTO storage_alerts (path, level, notified) VALUES (?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET level=excluded.level, notified=excluded.notified
+            """, (str(path), level, notified))
 
 
 def copy_data(b, source, stage):
@@ -425,7 +575,8 @@ def manage(b, args):
             enabled = b.run_cmd(["systemctl", "is-enabled", f"bover-boot-volume@{volume['mapper']}.service"],
                                 capture=True, check=False) == "enabled"
             print(f"{volume['source']} -> {volume['mapper']}: "
-                  f"{'mounted' if volume['ready'] else 'blocked'}, boot {'enabled' if enabled else 'disabled'}")
+                  f"{'mounted' if volume['ready'] else 'blocked'}, boot {'enabled' if enabled else 'disabled'}"
+                  f"{', ' + capacity_text(volume['source']) if volume['ready'] else ''}")
         marker = cfg["_app_dir"] / ".bover-volume-maintenance"
         if marker.exists():
             print(f"Cutover needs operator review: {marker.read_text().strip()}")
@@ -454,6 +605,25 @@ def manage(b, args):
             if current is not None and current != args.mapper:
                 raise ValueError("The bind already declares a different mapper")
             adopt_volume(b, cfg, source, volumes, args)
+        return
+    if args.volume_action == "grow":
+        if args.size_gib < 1:
+            raise ValueError("--size-gib must be positive")
+        source, _ = volume_bind(b, cfg, args.target)
+        print(f"Grow {source} to a {args.size_gib} GiB LUKS2 image")
+        if not args.apply:
+            print("Plan only. Apply checks capacity and grows the mounted ext4 filesystem in place.")
+            return
+        verify_tools(("cryptsetup", "systemd-creds", "findmnt", "fallocate", "losetup", "resize2fs"))
+        with b.app_volume_lock(app, exclusive=True):
+            cfg = b.load_app_config(app)
+            source, _ = volume_bind(b, cfg, args.target)
+            if (source.parent / ".bover-volume-maintenance").exists():
+                raise ValueError("Resolve the pending volume cutover before growing the bind")
+            mapper = cfg.get("encrypted_volumes", {}).get(str(source), "")
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,126}", mapper):
+                raise ValueError("The bind must first be registered as an encrypted volume")
+            grow_volume(b, source, mapper, args.size_gib * GIB)
         return
     migrating = args.volume_action == "migrate"
     source, mapper, volumes = volume_plan(b, cfg, args.target, args.size_gib, migrating=migrating)

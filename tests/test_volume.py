@@ -1,8 +1,9 @@
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -110,3 +111,45 @@ class TestVolumeWorkflow(unittest.TestCase):
         self.bover.run_cmd.side_effect = ["", ">fcs....... file"]
         with self.assertRaisesRegex(RuntimeError, "did not match"):
             bover_volume.copy_data(self.bover, self.data, self.app / "staging")
+
+
+    def test_growth_refuses_shrink_or_insufficient_host_space_without_mutating(self):
+        image = self.app / "sample.luks"
+        image.write_bytes(b"synthetic volume")
+        (self.app / "sample-data.conf").write_text(f"IMAGE={image}\nMAPPER=sample-data\nMOUNT_POINT={self.data}\n")
+        self.bover.run_cmd.return_value = "ext4"
+        with (
+            patch.object(bover_volume, "VOLUME_CONFIG", self.app),
+            patch.object(bover_volume, "private_file"),
+            patch.object(bover_volume, "verify_image_mount", return_value=Path("/dev/loop9")),
+            patch.object(bover_volume.shutil, "disk_usage", return_value=SimpleNamespace(free=bover_volume.GIB)),
+            patch.object(bover_volume.subprocess, "check_output") as decrypt,
+        ):
+            with self.assertRaisesRegex(ValueError, "Shrinking"):
+                bover_volume.grow_volume(self.bover, self.data, "sample-data", 1)
+            with self.assertRaisesRegex(ValueError, "Not enough free space"):
+                bover_volume.grow_volume(self.bover, self.data, "sample-data", 2 * bover_volume.GIB)
+        decrypt.assert_not_called()
+        self.assertEqual(image.read_bytes(), b"synthetic volume")
+        self.assertTrue(all(call.args[0][0] == "findmnt" for call in self.bover.run_cmd.call_args_list))
+
+    def test_storage_alert_retries_failed_delivery_and_deduplicates_transitions(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE storage_alerts (path TEXT PRIMARY KEY, level INTEGER, notified INTEGER)")
+
+        @contextmanager
+        def connection():
+            with db:
+                yield db
+
+        self.bover.get_db = connection
+        self.bover.send_telegram.side_effect = [False, True, True, True]
+        with patch.object(bover_volume, "storage_targets", return_value=[(self.data, "App & volume")]):
+            for percent in (70, 80, 81, 82, 95, 79, 74, 73):
+                with patch.object(bover_volume, "filesystem_usage", return_value=(percent, 1000)):
+                    bover_volume.sample_storage_pressure(self.bover)
+        alerts = [call.args[0] for call in self.bover.send_telegram.call_args_list]
+        self.assertEqual([msg.split(" on ")[0] for msg in alerts],
+                         ["Disk space warning", "Disk space warning", "Disk space critical", "Disk space recovered"])
+        self.assertTrue(all("App &amp; volume" in msg for msg in alerts))

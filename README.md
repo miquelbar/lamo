@@ -828,6 +828,29 @@ Bover checks the mount before starting, deploying, restarting, rolling
 back, running cron, or taking a backup. Use `./lamo app config example --json`
 for machine-readable mount status.
 
+### Monitor capacity and grow a volume
+
+Bover checks disk space about every two minutes. It measures the node's
+main storage filesystems, the filesystems holding mounted LUKS2 images,
+and the mounted volumes themselves. At 80% used it logs a warning, at
+95% it escalates to critical, and below 75% it reports recovery. If Telegram
+is configured, it sends each alert once and retries failed deliveries on
+the next sample. Check the latest log entries with
+`journalctl -u bover-metrics.service` on the node.
+
+```bash
+./lamo app volume status example
+./lamo app volume grow example --target /data --size-gib 20
+./lamo app volume grow example --target /data --size-gib 20 --apply
+```
+
+`--size-gib` is the new **total image size**. Back up the data before
+applying. Lamo checks that the registered volume is mounted from the
+expected image and requires room for the increase plus 1 GiB on the host
+filesystem. It grows the image, LUKS2 mapper, and ext4 filesystem in place.
+The application can keep running. If the command is interrupted, retry
+with the same size to complete the remaining steps. Shrinking is unsupported.
+
 ### Verify boot and recovery
 
 Test the offline recovery key before a supervised reboot. After the reboot,
@@ -919,7 +942,7 @@ make test
 ./lamo app status <app>          # Live container health check & HTTP probe
 ./lamo app stats <app>           # CPU/RAM metrics & historical differential stats
 ./lamo app config <app>          # Inspect app routing, slots and configuration
-./lamo app volume --help         # Create, migrate, adopt or inspect LUKS2 app volumes
+./lamo app volume --help         # Create, migrate, adopt, grow or inspect LUKS2 app volumes
 ./lamo app deploy <app>          # Deploy app with git pull, build, and zero downtime
 ./lamo app rollback <app>        # Instant rollback to previous slot
 ./lamo app restart <app>         # Restart active slot with zero downtime

@@ -3666,6 +3666,14 @@ def init_db():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_app_audits_app_ts ON app_audits(app, timestamp DESC)")
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS storage_alerts (
+                path TEXT PRIMARY KEY,
+                level INTEGER NOT NULL,
+                notified INTEGER NOT NULL
+            )
+        """)
+
         # Public HTTPS uptime watchdog state (deduplicated DOWN / RECOVERY alerts)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS watchdog_state (
@@ -4089,6 +4097,10 @@ def format_bytes(b):
 def sample_metrics():
     """Take a point-in-time sample from docker stats and persist to SQLite."""
     init_db()
+    try:
+        bover_volume.sample_storage_pressure(sys.modules[__name__])
+    except (OSError, sqlite3.Error) as exc:
+        print(f"[Storage] Could not check disk pressure: {exc}", file=sys.stderr)
     raw = run_cmd("docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}|{{.BlockIO}}'", capture=True)
     if not raw:
         return

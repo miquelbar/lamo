@@ -2020,7 +2020,7 @@ def cmd_app_volume(cfg, args):
         command += ["--size-gib", str(args.size_gib)]
     if getattr(args, "apply", False):
         command.append("--apply")
-    result = run_ssh(cfg, shlex.join(command), interactive=apply)
+    result = run_ssh(cfg, shlex.join(command), interactive=apply and args.volume_action != "grow")
     if result:
         sys.exit(result)
 

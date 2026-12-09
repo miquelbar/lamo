@@ -469,6 +469,10 @@ class TestLamoArgparse(unittest.TestCase):
               "--recovery-key-file", "/root/recovery key", "--apply"],
              "sudo -n /usr/local/bin/bover volume adopt demo --target /data --image /var/lib/volumes/demo.luks"
              " --mapper demo-data --recovery-key-file '/root/recovery key' --apply", True),
+            (["grow", "demo", "--size-gib", "12"],
+             "sudo -u bover bover volume grow demo --target /data --size-gib 12", False),
+            (["grow", "demo", "--size-gib", "12", "--apply"],
+             "sudo -n /usr/local/bin/bover volume grow demo --target /data --size-gib 12 --apply", False),
         ]:
             with (patch("sys.argv", ["lamo", "app", "volume", *values]),
                   patch.object(lamo_mod, "load_base_config", return_value=cfg),

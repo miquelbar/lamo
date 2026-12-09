@@ -197,7 +197,8 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                 </div>
                 <div>
                     <dt>LUKS2 application volumes</dt>
-                    <dd>Create, migrate, or adopt individual app data mounts with <code>lamo app volume</code>. Lamo manages a separate boot key so systemd can unlock the volume before Docker starts. Keep an offline recovery key. A whole-node snapshot can include the host unlock material.</dd>
+                    <dd>Create, migrate, adopt, or expand individual app data mounts with <code>lamo app volume</code>. Lamo manages a separate boot key so systemd can unlock the volume before Docker starts. Keep an offline recovery key. A whole-node snapshot can include the host unlock material.</dd>
+                    <dd>Bover warns before a data volume or its host filesystem fills up. Expand mounted ext4 volumes online when the host has room.</dd>
                     <dd><a href="https://github.com/miquelbar/lamo#15e-encrypted-application-data-volumes-luks2">Manage encrypted volumes</a></dd>
                 </div>
                 <div>

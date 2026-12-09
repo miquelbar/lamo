@@ -48,6 +48,7 @@
                 <span>lamo</span>
             </a>
             <nav aria-label="Main">
+                <a href="#dashboard">Dashboard</a>
                 <a href="#architecture">Architecture</a>
                 <a href="#security">Security</a>
                 <a href="#setup">Quick start</a>
@@ -126,6 +127,88 @@ step-gateway    10-setup-gateway-and-cli.sh <span class="t-ok">COMPLETED</span>
 step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
 <span class="t-dim">-------------------------------------------------------</span>
 <span class="t-ok">✓</span> All 12 steps verified via SHA-256 &amp; config hashes.</code></pre>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="dashboard" class="shell dashboard-section" aria-labelledby="dashboard-heading">
+            <div class="section-intro">
+                <h2 id="dashboard-heading">Your fleet at a glance</h2>
+                <p>Track node health, app resources, Caddy traffic, and CrowdSec activity from your workstation. Start the local dashboard with <code>python3 lamo dashboard</code>.</p>
+            </div>
+
+            <div class="terminal dashboard-preview">
+                <div class="terminal-bar">
+                    <p class="dashboard-preview-label"><strong>Fleet dashboard</strong><span>Sample data</span></p>
+                    <div class="terminal-tabs" role="tablist" aria-label="Dashboard preview">
+                        <button type="button" role="tab" id="preview-overview" aria-selected="true" aria-controls="preview-fleet-panel">Overview</button>
+                        <button type="button" role="tab" id="preview-apps" aria-selected="false" aria-controls="preview-apps-panel" tabindex="-1">Applications</button>
+                        <button type="button" role="tab" id="preview-crowdsec" aria-selected="false" aria-controls="preview-crowdsec-panel" tabindex="-1">CrowdSec</button>
+                    </div>
+                </div>
+
+                <div class="dashboard-preview-body">
+                    <div id="preview-fleet-panel" role="tabpanel" aria-labelledby="preview-overview" tabindex="0">
+                        <dl class="preview-kpis">
+                            <div><dt>Nodes connected</dt><dd>3 / 4</dd></div>
+                            <div><dt>Applications</dt><dd>12</dd></div>
+                            <div><dt>HTTP requests · 24 h</dt><dd>48,260</dd></div>
+                            <div><dt>HTTP 5xx · 24 h</dt><dd class="preview-bad">42</dd></div>
+                            <div><dt>CrowdSec drops</dt><dd>2,814</dd></div>
+                            <div><dt>Active SSH bans</dt><dd>3</dd></div>
+                        </dl>
+                        <div class="preview-operations">
+                            <figure class="preview-usage">
+                                <figcaption><strong>Application CPU</strong><span>Last 24 h</span></figcaption>
+                                <canvas id="preview-cpu" class="preview-cpu"
+                                    role="img" aria-label="Sample CPU usage averages 18% and peaks at 49% near 15:00."></canvas>
+                            </figure>
+                            <section class="preview-incidents" aria-labelledby="preview-incidents-title">
+                                <h3 id="preview-incidents-title">Incidents</h3>
+                                <ul>
+                                    <li><span class="preview-state preview-bad">Unreachable</span><strong>vps-reserve</strong><small>SSH timed out</small></li>
+                                    <li><span class="preview-state preview-warn">Degraded</span><strong>api.example.net</strong><small>42 server errors in 24 h</small></li>
+                                </ul>
+                            </section>
+                        </div>
+                    </div>
+
+                    <div id="preview-apps-panel" role="tabpanel" aria-labelledby="preview-apps" tabindex="0" hidden>
+                        <div class="preview-panel-intro">
+                            <h3>Application health</h3><span>24 h resource averages and HTTP traffic</span>
+                        </div>
+                        <div class="preview-table-wrap" role="region" aria-label="Application metrics table" tabindex="0">
+                            <table class="preview-table">
+                                <thead><tr><th scope="col">Application</th><th scope="col">Health</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disk</th><th scope="col">Requests</th><th scope="col">4xx</th><th scope="col">5xx</th></tr></thead>
+                                <tbody>
+                                    <tr><th scope="row">api.example.net<small>vps-east · Slot green</small></th><td class="preview-warn">Degraded</td><td>32%</td><td>768 MiB</td><td>3.1 GiB</td><td>28,160</td><td>126</td><td class="preview-bad">42</td></tr>
+                                    <tr><th scope="row">portal.example.net<small>vps-west · Slot blue</small></th><td class="t-ok">Healthy</td><td>14%</td><td>312 MiB</td><td>1.8 GiB</td><td>12,800</td><td>37</td><td>0</td></tr>
+                                    <tr><th scope="row">jobs.example.net<small>vps-east · Slot blue</small></th><td class="t-ok">Healthy</td><td>8%</td><td>224 MiB</td><td>0.9 GiB</td><td>7,300</td><td>19</td><td>0</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="preview-foot"><strong>api.example.net</strong><span>Deployed at 14:32 · Revision <code>c08a7b3</code> · 1 high CVE in the last audit</span></div>
+                    </div>
+
+                    <div id="preview-crowdsec-panel" role="tabpanel" aria-labelledby="preview-crowdsec" tabindex="0" hidden>
+                        <div class="preview-panel-intro">
+                            <h3>CrowdSec · vps-east</h3><span class="t-ok">Engine active · Firewall active</span>
+                        </div>
+                        <dl class="preview-kpis preview-security">
+                            <div><dt>Packets blocked</dt><dd>2,460</dd></div>
+                            <div><dt>Local alerts · 24 h</dt><dd>38</dd></div>
+                            <div><dt>Active local decisions</dt><dd>17</dd></div>
+                        </dl>
+                        <div class="preview-table-wrap" role="region" aria-label="CrowdSec alerts table" tabindex="0">
+                            <table class="preview-table">
+                                <thead><tr><th scope="col">Source IP</th><th scope="col">Target</th><th scope="col">Scenario</th><th scope="col">Alerts</th><th scope="col">Decision</th></tr></thead>
+                                <tbody>
+                                    <tr><th scope="row"><code>203.0.113.24</code></th><td>api.example.net</td><td>HTTP probing</td><td>8</td><td class="preview-warn">Ban active</td></tr>
+                                    <tr><th scope="row"><code>198.51.100.87</code></th><td>SSH on vps-east</td><td>SSH brute force</td><td>4</td><td class="preview-warn">Ban active</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
                     </div>
                 </div>
             </div>

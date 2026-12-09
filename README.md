@@ -838,9 +838,36 @@ The new plaintext key flows through pipes and stays out of persistent files.
 )
 ```
 
+### Declare encrypted bind mounts in the app manifest
+
+In `app.json`, use `encrypted_volumes` to map each protected host bind
+source to the name of its existing LUKS2 mapper. Keep ordinary bind mounts in
+`volumes` as usual. The example protects only `/data`.
+
+```json
+{
+  "volumes": [
+    "/opt/apps/example/data:/data",
+    "/opt/apps/example/cache:/cache"
+  ],
+  "encrypted_volumes": {
+    "/opt/apps/example/data": "example-data"
+  }
+}
+```
+
+This declaration checks the mount. It does not initialize, migrate, or
+unlock the volume. The host service above handles unlocking. Bover blocks
+its app starts, deployments, restarts, rollbacks, backups, and cron jobs
+when a required source is missing or mounted from a different device.
+Run `./lamo app config example` to see which encrypted binds are mounted or
+blocked. Add `--json` for machine-readable status.
+
+Docker can restart existing containers independently of Bover. Keep the
+underlying mount point inaccessible to the non-root app, as described above.
 For a Bover-managed app, add a drop-in with
-`sudo systemctl edit bover-app@example.service` so it waits for the boot unit and checks
-that the data directory is mounted. Point the app bind mount at the same host directory.
+`sudo systemctl edit bover-app@example.service` so the app waits for the
+boot unit and checks that the data directory is mounted.
 
 ```ini
 [Unit]

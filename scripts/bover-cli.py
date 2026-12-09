@@ -1715,34 +1715,68 @@ def resolve_secret_mounts(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
     ]
 
 
-def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
-    """
-    Resolve and validate host-to-container volume mappings for an application.
-    Supports:
-    1. Custom 'volumes' list: ["/mnt/storage/app/data:/data", ...]
-    2. Custom 'data_dir' path: "/mnt/storage/app/data" (mounted to /data)
-    3. Default convention: {app_dir}/data (mounted to /data if directory exists)
-    """
-    if "volumes" in cfg and isinstance(cfg["volumes"], list) and cfg["volumes"]:
-        validated = []
-        for raw_v in cfg["volumes"]:
-            s = str(raw_v).strip()
-            if s:
-                validated.append(validate_volume_spec(s, app_dir))
-        return validated
+def declared_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
+    """Resolve bind specifications without creating any host directories."""
+    explicit = cfg.get("volumes")
+    if isinstance(explicit, list) and explicit:
+        return [validate_volume_spec(str(raw).strip(), app_dir) for raw in explicit if str(raw).strip()]
 
     custom_data = cfg.get("data_dir")
     if custom_data:
-        p = Path(str(custom_data)).expanduser()
-        spec = validate_volume_spec(f"{p.resolve()}:/data", app_dir)
-        p.mkdir(parents=True, exist_ok=True)
-        return [spec]
+        path = Path(str(custom_data)).expanduser().resolve()
+        return [validate_volume_spec(f"{path}:/data", app_dir)]
 
     default_data = app_dir / "data"
     if default_data.exists() and not default_data.is_symlink():
         return [f"{default_data.resolve()}:/data"]
-
     return []
+
+
+def is_luks2_mount(source: str, mapper: str) -> bool:
+    """Match the exact mounted device to its kernel-reported LUKS2 mapper."""
+    try:
+        device = run_cmd(
+            ["findmnt", "--noheadings", "--raw", "--output", "MAJ:MIN", "--mountpoint", source],
+            capture=True, timeout=5,
+        )
+        if not re.fullmatch(r"[0-9]+:[0-9]+", device):
+            return False
+        dm = Path("/sys/dev/block") / device / "dm"
+        return (dm / "name").read_text().strip() == mapper and (dm / "uuid").read_text().startswith("CRYPT-LUKS2-")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def encrypted_volume_states(cfg: Dict[str, Any], volumes: List[str]) -> List[Dict[str, Any]]:
+    """Check only the host bind sources explicitly declared as encrypted."""
+    declared = cfg.get("encrypted_volumes", {})
+    if not isinstance(declared, dict):
+        raise ValueError("encrypted_volumes must map absolute bind sources to LUKS2 mapper names")
+    sources = {spec.split(":", 1)[0].strip() for spec in volumes}
+    states = []
+    for source, mapper in declared.items():
+        if (source not in sources or not source.startswith("/") or source == "/"
+                or os.path.realpath(source) != source):
+            raise ValueError(f"{source!r} must be a canonical absolute configured bind source")
+        if not isinstance(mapper, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,126}", mapper):
+            raise ValueError(f"Invalid LUKS2 mapper name for {source!r}")
+        states.append({"source": source, "mapper": mapper, "ready": is_luks2_mount(source, mapper)})
+    return states
+
+
+def require_encrypted_volumes(cfg: Dict[str, Any], volumes: List[str]):
+    for volume in encrypted_volume_states(cfg, volumes):
+        if not volume["ready"]:
+            raise ValueError(f"{volume['source']} is not mounted from the expected LUKS2 mapper {volume['mapper']}")
+
+
+def resolve_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
+    """Validate bind readiness before creating an ordinary custom data directory."""
+    volumes = declared_app_volumes(cfg, app_dir)
+    require_encrypted_volumes(cfg, volumes)
+    if cfg.get("data_dir") and not (isinstance(cfg.get("volumes"), list) and cfg["volumes"]):
+        Path(volumes[0].split(":", 1)[0]).mkdir(parents=True, exist_ok=True)
+    return volumes
 
 
 # ==============================================================================
@@ -2359,6 +2393,12 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
         sys.exit(1)
 
     app_dir = cfg["_app_dir"]
+    if "encrypted_volumes" in cfg:
+        try:
+            require_encrypted_volumes(cfg, declared_app_volumes(cfg, app_dir))
+        except ValueError as exc:
+            print(f"ERROR: Cannot deploy '{name}': {exc}", file=sys.stderr)
+            return None if triggered_by == "autodeploy" else False
     domain = cfg.get("domain")
     port = cfg.get("port")
     repo = cfg.get("repo")
@@ -2861,6 +2901,8 @@ def start_app(name: str):
     """Start the active slot of an app (called by systemd bover-app@<name> on boot) and resume any interrupted deploy."""
     validate_app_name(name)
     cfg = load_app_config(name)
+    if cfg and "encrypted_volumes" in cfg:
+        require_encrypted_volumes(cfg, declared_app_volumes(cfg, cfg["_app_dir"]))
     state = load_app_state(name)
     slot = state.get("active_slot") if state.get("active_slot") in VALID_SLOTS else "blue"
     container = validate_container_name_for_app(name, state.get("container"), fallback_slot=slot)
@@ -2931,7 +2973,7 @@ def rollback_app(name: str):
 
     target_slot = "green" if current_slot == "blue" else "blue"
     print(f"==> Rolling back '{name}' from slot '{current_slot}' to slot '{target_slot}'...")
-    deploy_app(name, no_pull=True, triggered_by="rollback")
+    return deploy_app(name, no_pull=True, triggered_by="rollback")
 
 
 def prune_app_versions(name, keep_versions=3):
@@ -4636,6 +4678,7 @@ def show_app_config(app_name: str, as_json: bool = False, show_secrets: bool = F
         cfg = json.load(f)
 
     state = load_app_state(app_name)
+    encrypted = encrypted_volume_states(cfg, declared_app_volumes(cfg, app_dir)) if "encrypted_volumes" in cfg else []
 
     # Read environment keys/secrets from .env
     env_keys = []
@@ -4661,6 +4704,8 @@ def show_app_config(app_name: str, as_json: bool = False, show_secrets: bool = F
             "state": state,
             "environment_keys": env_keys,
         }
+        if "encrypted_volumes" in cfg:
+            full_data["encrypted_volumes"] = encrypted
         if show_secrets:
             full_data["environment"] = env_vars
         print(json.dumps(full_data, indent=2))
@@ -4717,6 +4762,9 @@ def show_app_config(app_name: str, as_json: bool = False, show_secrets: bool = F
     if commit != "-":
         print(f" Deployed Commit:  {commit} (deployed: {deployed_disp})")
     print(f" Persistent Data:  {data_dir} -> /data")
+    for volume in encrypted:
+        status = "mounted" if volume["ready"] else "blocked"
+        print(f" Encrypted Data:   {volume['source']} -> {volume['mapper']} ({status})")
     crons_list = get_app_crons(cfg)
     enabled_crons = [c for c in crons_list if c.get("enabled", True)]
     cron_summary = f"{len(enabled_crons)} enabled / {len(crons_list)} total" if crons_list else "none configured"
@@ -7726,6 +7774,8 @@ def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "sc
             }
 
     try:
+        if mode == "exec" and "encrypted_volumes" in cfg:
+            require_encrypted_volumes(cfg, declared_app_volumes(cfg, app_dir))
         _, app_uid = get_or_create_app_user(app_name)
         state = load_app_state(app_name)
         active_slot = state.get("active_slot") or "blue"
@@ -9404,15 +9454,18 @@ def main():
     elif args.command == "caddy-dns-install":
         install_caddy_dns_gateway(prepare_only=args.prepare_only)
     elif args.command == "deploy":
-        deploy_app(args.name, no_pull=args.no_pull, resume=args.resume)
+        if deploy_app(args.name, no_pull=args.no_pull, resume=args.resume) is False:
+            sys.exit(1)
     elif args.command == "rollback":
-        rollback_app(args.name)
+        if rollback_app(args.name) is False:
+            sys.exit(1)
     elif args.command == "start":
         start_app(args.name)
     elif args.command == "stop":
         stop_app(args.name)
     elif args.command == "restart":
-        deploy_app(args.name, no_pull=True)
+        if deploy_app(args.name, no_pull=True) is False:
+            sys.exit(1)
     elif args.command == "logs":
         if args.name == "gateway":
             run_cmd(f"docker logs {'-f' if args.follow else ''} --tail {args.lines} {CADDY_CONTAINER}")

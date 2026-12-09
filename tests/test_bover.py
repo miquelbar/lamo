@@ -6,6 +6,8 @@ and SQLite metrics initialization.
 """
 
 import sys
+import io
+from contextlib import redirect_stdout
 import os
 import json
 import sqlite3
@@ -284,6 +286,70 @@ class TestBoverCaddyGeneration(unittest.TestCase):
             # 3. Explicit volumes list
             vols = bover_mod.resolve_app_volumes({"volumes": ["/mnt/disk/data:/data", "/mnt/disk/media:/media"]}, app_dir)
             self.assertEqual(vols, ["/mnt/disk/data:/data", "/mnt/disk/media:/media"])
+
+
+class TestEncryptedAppVolumes(unittest.TestCase):
+    def config(self, app_dir, **changes):
+        source = str(app_dir / "data")
+        return {
+            "_app_dir": app_dir,
+            "volumes": [f"{source}:/data", f"{app_dir}/media:/media"],
+            "encrypted_volumes": {source: "demo-data"},
+        } | changes
+
+    def test_only_declared_volume_requires_expected_luks2_mount(self):
+        app_dir = Path("/opt/apps/demo")
+        cfg = self.config(app_dir)
+        for actual_name, uuid, ready in [
+            ("demo-data", "CRYPT-LUKS2-test-demo-data", True),
+            ("other-data", "CRYPT-LUKS2-test-other-data", False),
+            ("demo-data", "LVM-test", False),
+        ]:
+            with self.subTest(actual_name=actual_name, uuid=uuid):
+                with (patch.object(bover_mod, "run_cmd", return_value="253:1") as probe,
+                      patch.object(Path, "read_text", side_effect=[actual_name, uuid])):
+                    if ready:
+                        self.assertEqual(bover_mod.resolve_app_volumes(cfg, app_dir), cfg["volumes"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "expected LUKS2"):
+                            bover_mod.resolve_app_volumes(cfg, app_dir)
+                self.assertEqual(probe.call_args.args[0][-1], str(app_dir / "data"))
+
+    def test_start_stops_before_docker_when_volume_is_unmounted(self):
+        app_dir = Path("/opt/apps/demo")
+        cfg = self.config(app_dir)
+        with (patch.object(bover_mod, "load_app_config", return_value=cfg),
+              patch.object(bover_mod, "run_cmd", return_value="") as run):
+            with self.assertRaisesRegex(ValueError, "expected LUKS2"):
+                bover_mod.start_app("demo")
+        run.assert_called_once()
+        self.assertIn("findmnt", run.call_args.args[0])
+
+    def test_config_reports_an_unavailable_mount_without_creating_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp).resolve()
+            app_dir = apps / "demo"
+            app_dir.mkdir()
+            cfg = self.config(app_dir)
+            cfg.pop("_app_dir")
+            (app_dir / "app.json").write_text(json.dumps(cfg))
+            output = io.StringIO()
+            with (patch.object(bover_mod, "APPS_DIR", apps),
+                  patch.object(bover_mod, "run_cmd", return_value=""),
+                  redirect_stdout(output)):
+                bover_mod.show_app_config("demo", as_json=True)
+            self.assertEqual(json.loads(output.getvalue())["encrypted_volumes"], [
+                {"source": str(app_dir / "data"), "mapper": "demo-data", "ready": False},
+            ])
+            self.assertFalse((app_dir / "data").exists())
+
+    def test_rejects_encryption_for_an_unconfigured_bind_source(self):
+        app_dir = Path("/opt/apps/demo")
+        cfg = self.config(app_dir, encrypted_volumes={"/mnt/unrelated": "demo-data"})
+        with patch.object(bover_mod, "run_cmd") as run:
+            with self.assertRaisesRegex(ValueError, "configured bind source"):
+                bover_mod.resolve_app_volumes(cfg, app_dir)
+        run.assert_not_called()
 
 
 class TestBoverByteParsingAndFormatting(unittest.TestCase):

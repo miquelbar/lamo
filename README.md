@@ -772,6 +772,124 @@ Containerized applications run isolated libraries and base images that standard 
 
 ---
 
+## 15.E. Encrypted application data volumes (LUKS2)
+
+Lamo includes an optional [systemd template](templates/systemd/bover-boot-volume@.service)
+for opening an existing file-backed LUKS2 volume at boot. On a Docker node,
+systemd runs the unlock before Docker restarts containers. The one-shot
+unit receives a private [systemd credential](https://www.freedesktop.org/software/systemd/man/257/systemd-creds.html),
+mounts the volume with `nodev,nosuid`, and releases the decrypted credential
+when the unit exits. The application gets a bind mount of its data directory.
+
+### Install the boot unit
+
+On the target node, run these commands from a checkout. The node needs
+systemd with encrypted credential support, cryptsetup, and an initialized
+LUKS2 image containing a filesystem. Keep an independently stored, tested
+recovery key before enrolling a boot key.
+
+```bash
+sudo install -D -m 0755 scripts/mount-boot-volume.sh \
+  /usr/local/libexec/bover-mount-boot-volume
+sudo install -m 0644 templates/systemd/bover-boot-volume@.service /etc/systemd/system/
+sudo install -d -m 0700 /etc/bover/volumes
+```
+
+The example uses a volume and app named `example`. From a root Bash shell
+on the node, put the following in `/etc/bover/volumes/example.conf` and set
+its permissions to `0600`. Use canonical absolute paths without symlinks.
+
+```ini
+IMAGE=/var/lib/encrypted-volumes/example.luks
+MAPPER=example-data
+MOUNT_POINT=/opt/apps/example/data
+```
+
+Prepare the empty underlying mount point as root-owned with mode `000`
+while unmounted. Set the application's ownership and permissions on the
+filesystem inside LUKS while mounted. This prevents a non-root app from
+writing to the host filesystem if Docker retries it after an unlock failure.
+
+### Enroll a separate boot key
+
+Run this one-time example in the same root Bash shell. Cryptsetup prompts
+for an existing recovery passphrase to add the new key. For a binary
+recovery key, give cryptsetup the file with `--key-file` from trusted storage.
+The new plaintext key flows through pipes and stays out of persistent files.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  image=/var/lib/encrypted-volumes/example.luks
+  credential=/etc/bover/volumes/example.cred
+  test ! -e "$credential"
+
+  stage=$(mktemp -d /run/bover-enroll.XXXXXX)
+  trap 'rm -f -- "$stage/volume-key"; rmdir -- "$stage"' EXIT
+
+  head -c 64 /dev/urandom |
+    systemd-creds encrypt --with-key=host --name=volume-key - "$stage/volume-key"
+  cryptsetup luksAddKey "$image" \
+    <(systemd-creds decrypt --name=volume-key "$stage/volume-key" -)
+  systemd-creds decrypt --name=volume-key "$stage/volume-key" - |
+    cryptsetup open --type luks2 --test-passphrase --key-file - "$image"
+  install -m 0600 "$stage/volume-key" "$credential"
+)
+```
+
+For a Bover-managed app, add a drop-in with
+`sudo systemctl edit bover-app@example.service` so it waits for the boot unit and checks
+that the data directory is mounted. Point the app bind mount at the same host directory.
+
+```ini
+[Unit]
+After=bover-boot-volume@example.service
+ConditionPathIsMountPoint=/opt/apps/example/data
+```
+
+### Verify boot and recovery
+
+```bash
+sudo systemctl daemon-reload
+sudo systemd-analyze verify bover-boot-volume@example.service
+sudo systemctl enable --now bover-boot-volume@example.service
+findmnt --mountpoint /opt/apps/example/data
+sudo journalctl -b -u bover-boot-volume@example.service
+./lamo app status example
+```
+
+Test the recovery key before a supervised reboot. After the reboot, check
+that the source is `/dev/mapper/example-data`, application data is intact,
+and the public health endpoint responds. The unlock service normally shows
+as inactive after its successful one-shot execution.
+
+If automatic unlock fails and the volume is still closed, open it with
+the offline recovery key. The following commands prompt for a recovery
+passphrase. For a binary recovery key, use `cryptsetup open --key-file`
+with the file from trusted storage.
+
+```bash
+sudo cryptsetup open --type luks2 /var/lib/encrypted-volumes/example.luks example-data
+sudo mount -o nodev,nosuid /dev/mapper/example-data /opt/apps/example/data
+findmnt --mountpoint /opt/apps/example/data
+sudo systemctl start bover-app@example.service
+./lamo app status example
+```
+
+When a container has already started with the empty underlying directory
+bound, restart that container after confirming the mount.
+
+### What the local key protects
+
+Keep the credential, host-key file, and host configuration outside
+application images and application backups. Host-key encryption protects
+the credential from unprivileged processes and separates it from the
+LUKS2 image. Root or an equivalent host administrator can recover it.
+A whole-host snapshot can contain both the host key and the encrypted
+credential. Use TPM-backed or external key custody when the threat
+includes that snapshot.
+
 ## 16. Cinematic Visual Identity Suite (`assets/`)
 
 The platform branding is based on 19th-century Mallorcan agricultural archetypes in the Serra de Tramuntana:
@@ -861,29 +979,3 @@ make test
 make test                        # Run automated unit test suite (56 tests)
 make clean                       # Clean bytecode, pycache and temporary files
 ```
-
-### Optional local unlock for a LUKS2 data volume
-
-The [systemd template](templates/systemd/bover-boot-volume@.service) opens a
-LUKS2 file-backed volume before Docker can restart containers. It uses
-[systemd encrypted credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html)
-and drops the decrypted credential when the one-shot service finishes.
-
-Install the unit in `/etc/systemd/system/` and
-`scripts/mount-boot-volume.sh` as `/usr/local/libexec/bover-mount-boot-volume`.
-Use root-owned paths and a root-only `/etc/bover/volumes` directory. For an
-instance named `example`, configure `example.conf` with `IMAGE`, `MAPPER` and
-`MOUNT_POINT`. Supply `example.cred` as a systemd encrypted credential named
-`volume-key`. Use a separate LUKS enrollment for boot and retain a tested
-offline recovery key. Enable `bover-boot-volume@example.service` after
-checking the credential and mount. Configure the dependent application's
-systemd unit to require the expected mount. Prepare the underlying directory
-as root-owned with mode `000` while unmounted. This prevents a non-root
-container from writing to the host filesystem if Docker retries it after an
-unlock failure.
-
-Keep the credential, host-key file, and host configuration outside images
-and application backups. Host-key encryption protects the credential from
-unprivileged processes and separates it from the data image. A whole-host
-snapshot can contain both the host key and the encrypted credential. Use
-TPM-backed or external key custody when the threat includes that snapshot.

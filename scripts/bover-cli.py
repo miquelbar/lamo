@@ -41,6 +41,7 @@ import tarfile
 import gzip
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union
 from zoneinfo import ZoneInfo
@@ -90,6 +91,14 @@ GITHUB_PINNED_KNOWN_HOSTS = (
     "github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\n"
     "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqWyi9/h00/e5jE82G6sI1G/9gK8rI7w5s4P3x6w+yB8kP+hA7K0+F9z1tG9e5y5Q1oK2eR3tS5r6+9m5v5g2e8r+yF2s6xK0r+t1m8n5g==\n"
 )
+
+
+try:
+    import bover_volume
+except ModuleNotFoundError as exc:
+    if exc.name != "bover_volume":
+        raise
+    from scripts import bover_volume
 
 
 def validate_app_name(name: str, *, allow_gateway: bool = False) -> str:
@@ -1975,6 +1984,41 @@ def is_deploy_locked(name: str) -> bool:
 
 
 @contextmanager
+def app_volume_lock(name, *, exclusive=False):
+    """Serialize mount cutover with Bover operations using application data."""
+    validate_app_name(name)
+    app_dir = APPS_DIR / name
+    if not app_dir.is_dir():
+        if exclusive:
+            raise ValueError(f"No application directory for {name!r}")
+        yield
+        return
+    fd = _open_lock_nofollow(app_dir / ".bover-volume.lock", 0o640)
+    try:
+        if exclusive and os.fstat(fd).st_uid == 0 and os.geteuid() == 0:
+            operator = pwd.getpwnam("bover")
+            os.fchown(fd, operator.pw_uid, operator.pw_gid)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"An application operation is in progress for {name!r}") from None
+        if (app_dir / ".bover-volume-maintenance").exists():
+            raise ValueError(f"Volume cutover for {name!r} needs operator review")
+        yield
+    finally:
+        os.close(fd)
+
+
+def guard_volume_maintenance(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        name = args[0] if args else kwargs.get("name", kwargs.get("app_name"))
+        with app_volume_lock(name):
+            return function(*args, **kwargs)
+    return guarded
+
+
+@contextmanager
 def gateway_lock(*, exclusive=False, wait=False):
     """Share the gateway during app deploys, or reserve it for gateway maintenance."""
     lock_file = APPS_DIR / ".bover-gateway.lock"
@@ -2366,6 +2410,7 @@ def dependency_deploy_allowed(app_dir, window, deployed, candidate):
     return provenance.isdisjoint({"dependencies", DEPENDABOT_EMAIL})
 
 
+@guard_volume_maintenance
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):
     """Wait for Caddy maintenance, or let the next automatic poll retry."""
     with gateway_lock(wait=triggered_by != "autodeploy") as acquired:
@@ -2897,6 +2942,7 @@ networks:
             pass
 
 
+@guard_volume_maintenance
 def start_app(name: str):
     """Start the active slot of an app (called by systemd bover-app@<name> on boot) and resume any interrupted deploy."""
     validate_app_name(name)
@@ -2944,6 +2990,7 @@ def start_app(name: str):
     print(f"==> App '{name}' is running.")
 
 
+@guard_volume_maintenance
 def stop_app(name: str):
     """Stop all containers for an app."""
     validate_app_name(name)
@@ -6900,6 +6947,7 @@ def _stage_data_dir_safe(src_root: Path, dst_root: Path, verified_databases: Lis
             _stage_data_dir_safe(item, sub_dst, verified_databases, app_name, is_root_level=False)
 
 
+@guard_volume_maintenance
 def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, float]:
     """
     Perform a consistent hot backup of an app's data directory and upload to Cloudflare R2.
@@ -7718,6 +7766,7 @@ def _resolve_active_container_for_cron(name: str) -> str:
     return candidate
 
 
+@guard_volume_maintenance
 def execute_cron_job(app_name: str, job: Dict[str, Any], triggered_by: str = "schedule", stream_output: bool = False) -> Dict[str, Any]:
     """
     Execute a single per-project cron job, guaranteeing overlap protection, timeout enforcement,
@@ -9201,6 +9250,8 @@ def main():
     )
     subparsers = parser.add_subparsers(dest="command")
 
+    bover_volume.volume_parser(subparsers)
+
     # init
     subparsers.add_parser("init", help="Initialize Caddy ALB gateway, systemd units, and metrics timer")
 
@@ -9435,10 +9486,16 @@ def main():
     # Principle of least privilege: drop root privileges to 'bover' daemon user
     if args.command in ("secret", "caddy-dns-install", "wildcard-dns") and os.geteuid() != 0:
         parser.error("this command requires root")
-    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns"):
+    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns", "volume"):
         drop_privileges_to_bover()
 
-    if args.command == "init":
+    if args.command == "volume":
+        try:
+            bover_volume.manage(sys.modules[__name__], args)
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+    elif args.command == "init":
         init_gateway()
     elif args.command == "systemd":
         install_systemd_units()

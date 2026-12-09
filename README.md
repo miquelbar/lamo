@@ -781,6 +781,42 @@ unit receives a private [systemd credential](https://www.freedesktop.org/softwar
 mounts the volume with `nodev,nosuid`, and releases the decrypted credential
 when the unit exits. The application gets a bind mount of its data directory.
 
+### Manage encrypted volumes with Lamo
+
+Update an existing node with `./lamo node update` to install the volume
+helper and systemd template. The node needs Docker, cryptsetup, systemd
+encrypted credentials, and ext4 utilities. Install rsync for migration.
+
+```bash
+./lamo app volume create example --target /data --size-gib 10
+./lamo app volume migrate example --target /data --size-gib 10
+./lamo app volume migrate example --target /data --size-gib 10 --apply
+./lamo app volume status example
+```
+
+Use **create** for a new or empty bind directory. **Migrate** shows a plan
+until `--apply` is supplied. Both commands operate on one app-owned bind
+directory. Other mounts, such as a cache, keep their current configuration.
+The commands use an interactive recovery passphrase and enroll a separate
+boot key. Keep the passphrase outside the node.
+
+Back up the app before a migration. Applying it stops the containers using
+the bind, verifies the copied data, switches the mount, and checks that
+restarted containers see the encrypted device. If a failure occurs before
+the new bind is activated, Lamo attempts to restore the previous directory
+and restart the original containers. Once the new bind is active, it keeps
+both copies for recovery in case the application has already written new
+data. The previous directory is preserved under the hidden path printed
+after migration. Treat it as unencrypted until your retention process
+retires it.
+
+If interrupted during cutover, use `volume status` to locate the mapper and
+maintenance marker. Verify the manifest, mounted device, original copy,
+and any writes made after the switch. Restore the original bind or finish
+mounting the encrypted volume using the manual steps below. Remove the
+reported marker only once the intended bind is in place and the app can be
+safely restarted. Keep both data copies until recovery is verified.
+
 ### Create a LUKS2 data volume
 
 Use `cryptsetup` to create the volume. Lamo's `encrypted_volumes` setting

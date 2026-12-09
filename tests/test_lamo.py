@@ -455,6 +455,21 @@ class TestLamoArgparse(unittest.TestCase):
                 lamo_mod.main()
                 mock_list.assert_called_once_with(base_cfg)
 
+    def test_volume_plan_is_unprivileged_and_apply_uses_a_terminal(self):
+        cfg = {"NODE_NAME": "test"}
+        for values, command, interactive in [
+            (["migrate", "demo", "--size-gib", "5"],
+             "sudo -u bover bover volume migrate demo --target /data --size-gib 5", False),
+            (["migrate", "demo", "--size-gib", "5", "--apply"],
+             "sudo -n /usr/local/bin/bover volume migrate demo --target /data --size-gib 5 --apply", True),
+        ]:
+            with (patch("sys.argv", ["lamo", "app", "volume", *values]),
+                  patch.object(lamo_mod, "load_base_config", return_value=cfg),
+                  patch.object(lamo_mod, "resolve_active_node", return_value=(cfg, {})),
+                  patch.object(lamo_mod, "run_ssh", return_value=0) as remote):
+                lamo_mod.main()
+                remote.assert_called_once_with(cfg, command, interactive=interactive)
+
     def test_app_namespace_routing(self):
         base_cfg = {
             "SERVER_IP": "127.0.0.1",

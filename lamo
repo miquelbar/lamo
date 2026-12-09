@@ -1341,7 +1341,10 @@ def cmd_update_node(cfg):
             "-P", str(cfg["SSH_PORT"]),
             "--",
             str(BASE_DIR / "scripts" / "bover-cli.py"),
-            f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/bover-cli.py",
+            str(BASE_DIR / "scripts" / "bover_volume.py"),
+            str(BASE_DIR / "scripts" / "mount-boot-volume.sh"),
+            str(BASE_DIR / "templates" / "systemd" / "bover-boot-volume@.service"),
+            f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/",
         ]
         subprocess.run(scp_cmd, check=True)
 
@@ -1349,7 +1352,10 @@ def cmd_update_node(cfg):
         helper_staged = shlex.quote(f"{stage_dir}/bover-helper.sh")
         wrapper_cmd = (
             "sudo mkdir -p /usr/local/lib/bover && "
-            f"sudo cp -- {cli_staged} /usr/local/lib/bover/bover_cli.py && "
+            f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_volume.py')} /usr/local/lib/bover/bover_volume.py && "
+            f"sudo install -D -m 0755 {shlex.quote(stage_dir + '/mount-boot-volume.sh')} /usr/local/libexec/bover-mount-boot-volume && "
+            f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover-boot-volume@.service')} /etc/systemd/system/ && "
+            f"sudo install -m 0644 {cli_staged} /usr/local/lib/bover/bover_cli.py && "
             "sudo python3 -m compileall -f -q /usr/local/lib/bover && "
             "sudo chmod -R 755 /usr/local/lib/bover && "
             "printf '#!/usr/bin/env python3\\nimport sys\\nsys.path.insert(0, \"/usr/local/lib/bover\")\\nfrom bover_cli import main\\nif __name__ == \"__main__\":\\n    main()\\n' | sudo tee /usr/local/bin/bover >/dev/null && "
@@ -1373,13 +1379,13 @@ def cmd_update_node(cfg):
                 f"sudo cp -- {helper_staged} /usr/local/bin/bover-helper && "
                 "sudo chmod 755 /usr/local/bin/bover-helper && "
                 "sudo chown root:root /usr/local/bin/bover-helper && "
-                "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
+                "(sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true) && "
                 "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
             )
         else:
             remote_install = (
                 wrapper_cmd +
-                "sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true && "
+                "(sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true) && "
                 "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
             )
         run_ssh(cfg, remote_install)
@@ -1999,6 +2005,20 @@ def cmd_node_action(base_cfg, args):
         print(f"{GREEN}✓ Node '{name}' removed from registry.{RESET}")
 
 
+def cmd_app_volume(cfg, args):
+    name = validate_app_name(args.app)
+    apply = args.volume_action == "create" or getattr(args, "apply", False)
+    command = ["sudo", "-n"] if apply else ["sudo", "-u", "bover"]
+    command += ["/usr/local/bin/bover" if apply else "bover", "volume", args.volume_action, name]
+    if args.volume_action != "status":
+        command += ["--target", args.target, "--size-gib", str(args.size_gib)]
+    if getattr(args, "apply", False):
+        command.append("--apply")
+    result = run_ssh(cfg, shlex.join(command), interactive=apply)
+    if result:
+        sys.exit(result)
+
+
 def cmd_app_action(base_cfg, args):
     """Handle application lifecycle and observability subcommands."""
     action = getattr(args, "app_action", None)
@@ -2016,7 +2036,9 @@ def cmd_app_action(base_cfg, args):
 
     cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
 
-    if action == "status":
+    if action == "volume":
+        cmd_app_volume(cfg, args)
+    elif action == "status":
         app_safe = validate_app_name(args.app)
         run_ssh(cfg, f"sudo -u bover bover status {shlex.quote(app_safe)}")
     elif action == "stats":
@@ -2384,6 +2406,8 @@ Examples:
         help="Manage applications (list, status, stats, deploy, rollback, restart, logs, config, env...)",
     )
     app_sub = app_p.add_subparsers(dest="app_action", help="Application action")
+    from scripts.bover_volume import volume_parser
+    volume_parser(app_sub)
     al_p = app_sub.add_parser("list", aliases=["ls"], help="List all applications across nodes (with server/node column)")
     al_p.add_argument("app", nargs="?", default=None, help="Optional specific app to inspect")
     as_p = app_sub.add_parser("status", help="Inspect live application health, HTTP response & routing state")

@@ -315,6 +315,20 @@ class TestEncryptedAppVolumes(unittest.TestCase):
                             bover_mod.resolve_app_volumes(cfg, app_dir)
                 self.assertEqual(probe.call_args.args[0][-1], str(app_dir / "data"))
 
+    def test_volume_cutover_excludes_other_app_operations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            (apps / "demo").mkdir()
+            with patch.object(bover_mod, "APPS_DIR", apps):
+                with bover_mod.app_volume_lock("demo", exclusive=True):
+                    with self.assertRaisesRegex(ValueError, "operation is in progress"):
+                        with bover_mod.app_volume_lock("demo"):
+                            self.fail("Shared operation entered during cutover")
+                (apps / "demo" / ".bover-volume-maintenance").write_text("fixture")
+                with self.assertRaisesRegex(ValueError, "needs operator review"):
+                    with bover_mod.app_volume_lock("demo"):
+                        self.fail("Interrupted cutover did not block the operation")
+
     def test_start_stops_before_docker_when_volume_is_unmounted(self):
         app_dir = Path("/opt/apps/demo")
         cfg = self.config(app_dir)

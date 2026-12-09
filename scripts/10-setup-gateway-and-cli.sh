@@ -13,6 +13,11 @@ echo "==> [10] Installing and precompiling 'bover' CLI into /usr/local/lib/bover
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p /usr/local/lib/bover
 cp "${SCRIPT_DIR}/bover-cli.py" /usr/local/lib/bover/bover_cli.py
+install -m 0644 "${SCRIPT_DIR}/bover_volume.py" /usr/local/lib/bover/bover_volume.py
+install -D -m 0755 "${SCRIPT_DIR}/mount-boot-volume.sh" /usr/local/libexec/bover-mount-boot-volume
+unit_dir="${SCRIPT_DIR}/templates/systemd"
+if [[ ! -d "$unit_dir" ]]; then unit_dir="${SCRIPT_DIR}/../templates/systemd"; fi
+install -m 0644 "${unit_dir}/bover-boot-volume@.service" /etc/systemd/system/
 python3 -m compileall -f -q /usr/local/lib/bover
 chmod -R 755 /usr/local/lib/bover
 cat <<'EOF' > /usr/local/bin/bover

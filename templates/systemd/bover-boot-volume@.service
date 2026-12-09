@@ -1,0 +1,19 @@
+[Unit]
+Description=Open managed encrypted volume %i
+After=local-fs.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45s
+EnvironmentFile=/etc/bover/volumes/%i.conf
+LoadCredentialEncrypted=volume-key:/etc/bover/volumes/%i.cred
+ExecStart=/usr/local/libexec/bover-mount-boot-volume
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+
+[Install]
+WantedBy=docker.service

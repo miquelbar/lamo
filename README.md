@@ -861,3 +861,29 @@ make test
 make test                        # Run automated unit test suite (56 tests)
 make clean                       # Clean bytecode, pycache and temporary files
 ```
+
+### Optional local unlock for a LUKS2 data volume
+
+The [systemd template](templates/systemd/bover-boot-volume@.service) opens a
+LUKS2 file-backed volume before Docker can restart containers. It uses
+[systemd encrypted credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html)
+and drops the decrypted credential when the one-shot service finishes.
+
+Install the unit in `/etc/systemd/system/` and
+`scripts/mount-boot-volume.sh` as `/usr/local/libexec/bover-mount-boot-volume`.
+Use root-owned paths and a root-only `/etc/bover/volumes` directory. For an
+instance named `example`, configure `example.conf` with `IMAGE`, `MAPPER` and
+`MOUNT_POINT`. Supply `example.cred` as a systemd encrypted credential named
+`volume-key`. Use a separate LUKS enrollment for boot and retain a tested
+offline recovery key. Enable `bover-boot-volume@example.service` after
+checking the credential and mount. Configure the dependent application's
+systemd unit to require the expected mount. Prepare the underlying directory
+as root-owned with mode `000` while unmounted. This prevents a non-root
+container from writing to the host filesystem if Docker retries it after an
+unlock failure.
+
+Keep the credential, host-key file, and host configuration outside images
+and application backups. Host-key encryption protects the credential from
+unprivileged processes and separates it from the data image. A whole-host
+snapshot can contain both the host key and the encrypted credential. Use
+TPM-backed or external key custody when the threat includes that snapshot.

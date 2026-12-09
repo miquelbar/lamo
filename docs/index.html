@@ -172,45 +172,30 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
             </div>
         </section>
 
-        <section id="security" class="shell security-section">
-            <div class="section-intro">
-                <h2>Hardened from the first boot</h2>
-                <p>Security controls are applied reproducibly during onboarding and kept lightweight with systemd resource limits so your applications always keep CPU and memory priority.</p>
+        <section id="security" class="shell security-section" aria-labelledby="security-heading">
+            <div class="security-intro">
+                <h2 id="security-heading">Secure each node. <em>Keep data recoverable.</em></h2>
+                <a class="security-link" href="https://github.com/miquelbar/lamo#2-security-philosophy-and-hardening-decisions">Read the hardening guide</a>
             </div>
 
-            <dl class="details">
+            <div class="security-controls">
                 <div>
-                    <dt>Zero-lockout SSH controls</dt>
-                    <dd>Lamo enables hybrid post-quantum SSH key exchange (ML-KEM-768 or sntrup761, each paired with X25519) when the server supports it. The client must support a common hybrid method, and classical algorithms remain available for older clients. Public-key-only login and three-phase port migration with automatic rollback help prevent lockouts.</dd>
+                    <h3>SSH and HTTPS</h3>
+                    <p>Lamo sets up key-only SSH and checks a new port before closing the old one. Caddy manages HTTPS certificates. CrowdSec and Fail2ban block abusive traffic.</p>
                 </div>
                 <div>
-                    <dt>CrowdSec IPS &amp; Fail2ban</dt>
-                    <dd>Blocks SSH brute-force and Caddy HTTP scanners in kernel <code>nftables</code> across both host (<code>input</code>) and Docker (<code>forward</code>) chains, with escalating multi-day bans and cgroup caps.</dd>
+                    <h3>App isolation</h3>
+                    <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. Bover runs security scans and can send node alerts to Telegram.</p>
                 </div>
                 <div>
-                    <dt>Per-app Linux isolation</dt>
-                    <dd>Each app runs under its own UID (<code>2001–2999</code>) with <code>no-new-privileges</code>, <code>pids_limit</code>, read-only GitHub deploy keys, and a host-salted AES-256 secrets vault.</dd>
+                    <h3>Encrypted storage and backups</h3>
+                    <p>LUKS2 volumes unlock at boot and can grow online with ext4. Bover warns when storage runs low, backs up to R2 or S3, and can verify SQLite integrity before a restore.</p>
+                    <p class="security-links">
+                        <a class="security-link" href="https://github.com/miquelbar/lamo#15e-encrypted-application-data-volumes-luks2">Manage LUKS2 volumes</a>
+                        <a class="security-link" href="https://github.com/miquelbar/lamo#15c-automated-cloudflare-r2-backups--integrity-verification-lamo-app-backup">Verify backups</a>
+                    </p>
                 </div>
-                <div>
-                    <dt>Zero-downtime Caddy ALB</dt>
-                    <dd>Automatic Let's Encrypt certificates and HTTP/3 (QUIC). Caddy uses Go's default TLS groups, so compatible builds and clients can negotiate hybrid X25519 + ML-KEM-768 for TLS 1.3 key exchange. Builds go to the idle slot and pass live health probes before Caddy switches routes.</dd>
-                </div>
-                <div>
-                    <dt>LUKS2 application volumes</dt>
-                    <dd>Create, migrate, adopt, or expand individual app data mounts with <code>lamo app volume</code>. Lamo manages a separate boot key so systemd can unlock the volume before Docker starts. Keep an offline recovery key. A whole-node snapshot can include the host unlock material.</dd>
-                    <dd>Bover warns before a data volume or its host filesystem fills up. Expand mounted ext4 volumes online when the host has room.</dd>
-                    <dd><a href="https://github.com/miquelbar/lamo#15e-encrypted-application-data-volumes-luks2">Manage encrypted volumes</a></dd>
-                </div>
-                <div>
-                    <dt>Verified encrypted backups</dt>
-                    <dd>Daily hot backups to Cloudflare R2 or S3 with sandboxed SQLite <code>PRAGMA integrity_check</code> verification, 3-attempt hourly retries, and rolling local retention.</dd>
-                    <dd>For post-quantum credential recovery, portable exports use a native hybrid <code>age1pq1</code> recipient (X25519 + ML-KEM-768). Keep the recovery identity off-node.</dd>
-                </div>
-                <div>
-                    <dt>Autonomous node watchdogs</dt>
-                    <dd>Unattended Debian/Ubuntu &amp; Docker CE security patches, daily Trivy CVE audits, and Telegram notifications for system upgrades, server reboots, and out-of-band KVM logins.</dd>
-                </div>
-            </dl>
+            </div>
         </section>
 
         <section id="setup" class="band">

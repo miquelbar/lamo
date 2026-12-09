@@ -430,7 +430,6 @@ h3 {
 }
 
 .archetype-body p code,
-.details dd code,
 .setup li code {
     color: var(--text);
     font-size: 0.9em;
@@ -450,33 +449,71 @@ h3 {
     color: var(--accent);
 }
 
-/* Security Details Grid */
+/* Security */
 
 .security-section {
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    gap: clamp(24px, 6vw, 88px);
     padding-block: clamp(52px, 7.5vw, 92px);
 }
 
-.details {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 32px 28px;
+.security-intro h2 {
+    font-size: clamp(1.95rem, 3.7vw, 3.5rem);
+    text-wrap: initial;
 }
 
-.details div {
+.security-intro em {
+    display: block;
+    margin-top: 0.06em;
+    color: var(--accent-hover);
+    font-family: var(--font-serif);
+    font-weight: 400;
+    letter-spacing: -0.015em;
+}
+
+.security-intro > a {
+    margin-top: 16px;
+}
+
+.security-controls > div {
+    padding-block: 20px;
     border-top: 1px solid var(--border);
-    padding-top: 16px;
 }
 
-.details dt {
-    font-size: 1.03rem;
-    font-weight: 700;
-    color: var(--text);
+.security-controls > div:last-child {
+    padding-bottom: 0;
 }
 
-.details dd {
+.security-controls h3 {
+    font-size: 1.2rem;
+    line-height: 1.25;
+}
+
+.security-controls p {
     margin-top: 8px;
+    max-width: 62ch;
     color: var(--muted);
-    font-size: 0.95rem;
+}
+
+.security-links {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 22px;
+}
+
+.security-link {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 44px;
+    color: var(--text);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    text-decoration-color: var(--accent);
+}
+
+.security-link:hover {
+    color: var(--accent-hover);
 }
 
 /* Quick Start */
@@ -603,10 +640,6 @@ footer {
         grid-template-columns: minmax(0, 1fr);
     }
 
-    .details {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
     .section-intro {
         grid-template-columns: minmax(0, 1fr);
         gap: 14px;
@@ -618,9 +651,8 @@ footer {
         width: calc(100% - 32px);
     }
 
-    .details {
+    .security-section {
         grid-template-columns: minmax(0, 1fr);
-        gap: 22px;
     }
 
     h1 {

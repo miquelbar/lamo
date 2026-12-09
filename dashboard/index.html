@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0e1420">
+  <title>Lamo · Operaciones</title>
+  <link rel="icon" href="/icon.png">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Ir al panel</a>
+  <aside class="rail">
+    <a class="brand" href="#main"><img src="/icon.png" alt="" width="34" height="34"><span>Lamo<small>Operaciones</small></span></a>
+    <nav aria-label="Secciones del panel">
+      <a href="#main" aria-current="location"><span class="nav-icon overview" aria-hidden="true"></span>Resumen</a>
+      <a href="#nodes"><span class="nav-icon nodes" aria-hidden="true"></span>Nodos</a>
+      <a href="#applications"><span class="nav-icon apps" aria-hidden="true"></span>Aplicaciones</a>
+      <a href="#crowdsec"><span class="nav-icon crowd" aria-hidden="true"></span>CrowdSec</a>
+      <a href="#infrastructure"><span class="nav-icon infra" aria-hidden="true"></span>Infraestructura</a>
+    </nav>
+    <div class="rail-foot"><span class="dot live"></span>Solo localhost</div>
+  </aside>
+  <main id="main">
+    <header class="page-header">
+      <div>
+        <h1>Estado de la flota</h1>
+        <p id="subtitle">Consultando el inventario de Lamo…</p>
+      </div>
+      <div class="toolbar">
+        <time id="updated" aria-live="polite"></time>
+        <select id="interval" aria-label="Intervalo de actualización automática">
+          <option value="60000">Cada 1 min</option>
+          <option value="120000">Cada 2 min</option>
+          <option value="300000">Cada 5 min</option>
+          <option value="0">En pausa</option>
+        </select>
+        <button id="refresh" type="button">Actualizar</button>
+      </div>
+    </header>
+    <p id="demo" class="notice demo" hidden>Modo demo · Datos simulados</p>
+    <p id="error" class="notice error" role="status" hidden></p>
+    <section class="summary" aria-label="Indicadores de la flota">
+      <div><p>Nodos conectados</p><strong id="kpi-nodes">—</strong><small id="hint-nodes">Acceso por SSH</small></div>
+      <div><p>Apps detectadas</p><strong id="kpi-apps">—</strong><small id="hint-apps">Estado de contenedores</small></div>
+      <div><p>Peticiones HTTP</p><strong id="kpi-http">—</strong><small id="hint-http">Últimas 24 h · Caddy</small></div>
+      <div><p>Errores 5xx</p><strong id="kpi-errors">—</strong><small id="hint-errors">Últimas 24 h · Caddy</small></div>
+      <div><p><a href="#crowdsec">Paquetes bloqueados</a></p><strong id="kpi-dropped">—</strong><small id="hint-dropped">Contador de CrowdSec</small></div>
+      <div><p>Bloqueos SSH activos</p><strong id="kpi-ssh-bans">—</strong><small id="hint-ssh-bans">Fail2ban · Jail sshd</small></div>
+    </section>
+
+    <div class="overview-grid">
+      <section class="panel activity" aria-labelledby="usage-title">
+        <header class="panel-head">
+          <div><h2 id="usage-title">Consumo de aplicaciones</h2><p id="chart-subtitle">Media de las apps con muestras</p></div>
+          <div class="segments" role="group" aria-label="Periodo de consumo">
+            <button type="button" data-window="1h" aria-pressed="false">1 h</button>
+            <button type="button" data-window="24h" aria-pressed="true">24 h</button>
+            <button type="button" data-window="7d" aria-pressed="false">7 d</button>
+          </div>
+        </header>
+        <div class="chart-controls">
+          <div class="segments metrics" role="group" aria-label="Métrica del gráfico">
+            <button type="button" data-metric="0" aria-pressed="true">CPU</button>
+            <button type="button" data-metric="1" aria-pressed="false">RAM</button>
+            <button type="button" data-metric="2" aria-pressed="false">Disco</button>
+          </div>
+          <select id="chart-app" aria-label="Aplicación del gráfico"><option value="">Todas las apps</option></select>
+        </div>
+        <div class="chart-wrap" id="chart-wrap">
+          <canvas id="chart" role="img" aria-label="Serie temporal de consumo"></canvas>
+          <p id="chart-empty">Esperando las primeras muestras…</p>
+          <output id="chart-point" hidden></output>
+        </div>
+        <p class="chart-foot" id="chart-foot">Histórico de Bover</p>
+      </section>
+      <section class="panel incidents" aria-labelledby="incidents-title">
+        <header class="panel-head"><div><h2 id="incidents-title">Incidencias</h2><p id="incident-count">Comprobando la flota…</p></div></header>
+        <div id="incident-list" class="incident-list"></div>
+        <div id="incident-pager" class="pager"></div>
+      </section>
+    </div>
+
+    <section class="panel list-panel" id="nodes" aria-labelledby="nodes-title">
+      <header class="panel-head"><div><h2 id="nodes-title">Nodos</h2><p>Conectividad, recursos del host y estado de Caddy</p></div><input type="search" id="node-search" aria-label="Buscar nodos" placeholder="Buscar nodo"></header>
+      <div class="table-wrap">
+        <table class="node-table">
+          <thead><tr><th scope="col">Nodo</th><th scope="col">Conexión</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disco raíz</th><th scope="col">Apps</th><th scope="col">Caddy</th><th scope="col">Uptime</th></tr></thead>
+          <tbody id="node-rows"></tbody>
+        </table>
+      </div>
+      <div id="node-pager" class="pager"></div>
+    </section>
+
+    <section class="panel list-panel" id="applications" aria-labelledby="apps-title">
+      <header class="panel-head list-head">
+        <div><h2 id="apps-title">Aplicaciones</h2><p id="app-period">Consumo medio · 24 h. Tráfico de Caddy · 24 h.</p></div>
+        <div class="filters">
+          <input type="search" id="search" aria-label="Buscar aplicaciones" placeholder="Buscar app o dominio">
+          <select id="node-filter" aria-label="Filtrar por nodo"><option value="">Todos los nodos</option></select>
+        </div>
+      </header>
+      <div class="table-wrap">
+        <table class="app-table">
+          <thead><tr>
+            <th scope="col" aria-sort="ascending"><button type="button" data-sort="name">Aplicación</button></th>
+            <th scope="col">Estado</th>
+            <th scope="col"><button type="button" data-sort="0">CPU media</button></th>
+            <th scope="col"><button type="button" data-sort="1">RAM media</button></th>
+            <th scope="col"><button type="button" data-sort="2">Disco medio</button></th>
+            <th scope="col"><button type="button" data-sort="requests">Peticiones</button></th>
+            <th scope="col"><button type="button" data-sort="client">4xx</button></th>
+            <th scope="col"><button type="button" data-sort="server">5xx</button></th>
+            <th scope="col"><button type="button" data-sort="deployed">Despliegue activo</button></th>
+            <th scope="col"><button type="button" data-sort="cves">CVEs</button></th>
+          </tr></thead>
+          <tbody id="app-rows"></tbody>
+        </table>
+      </div>
+      <div id="app-pager" class="pager"></div>
+    </section>
+
+    <section class="panel list-panel" id="crowdsec" aria-labelledby="crowdsec-title">
+      <header class="panel-head"><div><h2 id="crowdsec-title">CrowdSec</h2><p id="crowdsec-updated">Protección del nodo</p></div>
+        <select id="crowdsec-node" aria-label="Nodo de CrowdSec"></select>
+      </header>
+      <div id="crowdsec-detail" class="infra-detail"></div>
+      <section id="crowdsec-activity" class="crowdsec-activity" aria-labelledby="crowdsec-activity-title">
+        <header class="panel-head"><div><h3 id="crowdsec-activity-title">Actividad de seguridad</h3>
+          <p>Alertas de CrowdSec y decisiones locales del nodo</p></div>
+          <div class="filters">
+            <input id="crowdsec-search" type="search" aria-label="Buscar alertas de CrowdSec" placeholder="IP, app o escenario">
+            <select id="crowdsec-window" aria-label="Periodo de actividad de CrowdSec">
+              <option value="24h">Últimas 24 h</option><option value="7d">Últimos 7 días</option>
+            </select>
+          </div>
+        </header>
+        <div id="crowdsec-results" class="infra-detail"><p>Abre esta sección para consultar las alertas.</p></div>
+      </section>
+    </section>
+
+    <section class="panel list-panel" id="infrastructure" aria-labelledby="infra-title">
+      <header class="panel-head"><div><h2 id="infra-title">Infraestructura</h2><p>Dominios, protección de red y volúmenes LUKS2 por nodo</p></div><input type="search" id="infra-search" aria-label="Buscar infraestructura" placeholder="Buscar nodo o dominio"></header>
+      <div id="infra-rows"></div>
+      <div id="infra-pager" class="pager"></div>
+    </section>
+    <footer>Histórico de Bover · Tráfico registrado por Caddy · Estado del host por SSH</footer>
+  </main>
+</body>
+</html>

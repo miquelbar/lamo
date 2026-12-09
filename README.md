@@ -975,3 +975,23 @@ make test
 make test                        # Run automated unit tests
 make clean                       # Clean bytecode, pycache and temporary files
 ```
+
+## Local operations dashboard
+
+Run this from the checkout on your Mac with Python 3 and your existing SSH setup:
+
+```bash
+python3 lamo dashboard
+```
+
+Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port `--demo` for synthetic data without SSH, or `--demo-nodes 100` to explore a larger fleet. Collection runs in parallel, with at most 16 concurrent SSH sessions. Search and paging keep long inventories manageable.
+
+The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a host key already verified in your SSH known hosts and permission to run Bover as the `bover` user through noninteractive sudo. The collector reads the existing Bover SQLite database and application state. It installs no agent and runs no deployments.
+
+- **Incidents** link to the affected node, app, or infrastructure. Application health comes from the active Docker container and its health check when configured. Caddy health checks the admin API inside its container.
+- **Resources** show a live host snapshot and observed per-app means for CPU, RAM, and disk footprint over 1 hour, 24 hours, or 7 days. App CPU uses Docker's scale, where 100% is one logical core. Gaps represent missing samples.
+- **HTTP** shows the newest available 24-hour Caddy snapshot from Bover, including 4xx and 5xx classes. The snapshot covers Caddy access logs read by the Bover sampler. A dash means no recent sample.
+- **Deployments and CVEs** show the active revision, latest deployment attempt, and latest stored Bover audit. The interface flags audits older than the active deployment. The expanded app row lists each CVE with severity, affected package, installed version, and fixed version. The dashboard reads existing reports without starting a scan.
+- **Infrastructure** lists each configured domain with its app and route type. It compares observed Linux LUKS2 mounts with Bover declarations to identify mounts that are active without a manifest entry. CrowdSec reports cumulative firewall packet drops from the bouncer metrics on the node. It reads the localhost Prometheus endpoint or falls back to the installed `cscli` when the SSH user has noninteractive sudo access. This counter can reset. The CrowdSec section lets you select a node and see packet totals, IP decisions, and the breakdown by origin when `cscli` provides it. The activity view queries a selected node on demand, with 24-hour and 7-day windows and up to 100 recent alerts. It ranks IPs and ranges by alert count when CrowdSec records a ban decision. Expand an alert to see its scenario and the recorded HTTP or SSH context. A domain is associated with an app when it matches the node's configured domains. The active local decision list and the firewall packet counters are separate data sources. Packet drops and logged HTTP requests have different units. Fail2ban shows current and total SSH bans for the `sshd` jail when the SSH user can query it with noninteractive sudo.
+
+The HTTP server binds only to `127.0.0.1`. Keep the access link private. The API requires the per-run token even for connections from another local process. Restart the dashboard to invalidate the previous token. The collector disables SSH agent, X11, tunnel, and port forwarding, uses existing verified host keys, and limits response size and request time. A malformed response marks the affected node as having incomplete telemetry. The dashboard is designed for local access.

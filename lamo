@@ -218,7 +218,7 @@ def load_base_config(allow_empty=False):
     return cfg
 
 
-def get_nodes_registry(base_cfg):
+def get_nodes_registry(base_cfg, *, persist=True):
     """Load or initialize multi-server cattle registry (nodes.json)."""
     nodes_file = get_active_nodes_path()
     if nodes_file.exists():
@@ -251,9 +251,10 @@ def get_nodes_registry(base_cfg):
             }
         }
     }
-    nodes_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(nodes_file, "w") as f:
-        json.dump(data, f, indent=2)
+    if persist:
+        nodes_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(nodes_file, "w") as f:
+            json.dump(data, f, indent=2)
     return data
 
 
@@ -837,9 +838,9 @@ trap - EXIT
     return True
 
 
-def resolve_active_node(base_cfg, target_node_name=None):
+def resolve_active_node(base_cfg, target_node_name=None, *, registry=None):
     """Resolve target cattle node configuration for execution."""
-    reg = get_nodes_registry(base_cfg)
+    reg = get_nodes_registry(base_cfg) if registry is None else registry
     node_name = target_node_name or reg.get("default")
     if not node_name or node_name not in reg.get("nodes", {}):
         available = ", ".join(reg.get("nodes", {}).keys())
@@ -2281,9 +2282,13 @@ Examples:
 
     subparsers = parser.add_subparsers(
         dest="subcommand",
-        metavar="{setup,settings,node,app,telegram}",
+        metavar="{setup,settings,node,app,telegram,dashboard}",
         help="Command to execute",
     )
+    dashboard = subparsers.add_parser("dashboard", help="Run the read-only fleet dashboard on localhost")
+    dashboard.add_argument("--port", type=int, default=8765, help="Local port (default: 8765)")
+    dashboard.add_argument("--demo", action="store_true", help="Use synthetic data without connecting to servers")
+    dashboard.add_argument("--demo-nodes", type=int, metavar="N", help="Demo fleet size from 1 to 200 (implies --demo)")
 
     def _add_node_settings_args(p):
         p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
@@ -2540,6 +2545,22 @@ Examples:
         sys.exit(0)
 
     sub = args.subcommand
+    if sub == "dashboard":
+        from scripts.dashboard import serve
+
+        demo = args.demo or args.demo_nodes is not None
+
+        def inventory():
+            base_cfg = load_base_config(allow_empty=True)
+            registry = get_nodes_registry(base_cfg, persist=False)
+            return {
+                name: resolve_active_node(base_cfg, name, registry=registry)[0]
+                for name in registry["nodes"]
+            }
+
+        serve(args.port, demo, inventory, get_ssh_identity_opts, args.demo_nodes)
+        return
+
     allow_empty_cfg = (
         sub == "setup"
         or (sub in ("node", "nodes", "server", "servers") and getattr(args, "node_action", None) in ("setup", "add"))

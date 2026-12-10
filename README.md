@@ -394,7 +394,7 @@ When running `./lamo deploy <app>`:
 ```bash
 ./lamo app rollback myapp
 ```
-Immediately updates Caddy routing back to the previous slot and reloads configuration in 0 ms.
+Bover starts the retained containers from the previous successful revision and checks their health before switching traffic in Caddy. The current revision continues serving until that check passes. A previous slot becomes available after a successful deployment replaces an existing one. Starting another build can reuse the inactive slot. Rollback restores the containers and their revision. Persistent data and database migrations require their own recovery procedure.
 
 ---
 
@@ -984,9 +984,24 @@ Run this from the checkout on your Mac with Python 3 and your existing SSH setup
 python3 lamo dashboard
 ```
 
-Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port `--demo` for synthetic data without SSH, or `--demo-nodes 100` to explore a larger fleet. Collection runs in parallel, with at most 16 concurrent SSH sessions. Search and paging keep long inventories manageable.
+Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port, `--demo` for synthetic telemetry with app operations disabled, or `--demo-nodes 100` to explore a larger fleet. Collection runs in parallel, with at most 16 concurrent SSH sessions.
 
-The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a host key already verified in your SSH known hosts and permission to run Bover as the `bover` user through noninteractive sudo. The collector reads the existing Bover SQLite database and application state. It installs no agent and runs no deployments.
+The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a verified SSH host key and permission to run Bover as the `bover` user through noninteractive sudo. Update existing nodes with `./lamo -n <node> node update` before using application operations.
+
+### Deploy from the dashboard
+
+1. In **Aplicaciones**, choose **Nueva aplicación**. Select a connected node and enter an app name, a GitHub SSH URL such as `git@github.com:example/demo-app.git`, and the branch. Select **Comprobar repositorio**.
+2. For a private repository, add the displayed key in GitHub as a read-only deploy key and check the repository again. Lamo detects a root-level `Dockerfile` or `docker-compose.yml` and suggests a port and health path. With Compose, select the service that should receive web traffic.
+3. Point your public hostname at the node. Enter that hostname, confirm the port and health path, then select **Registrar y desplegar**. The checklist shows the build, container health, Caddy route, active revision, and public HTTPS check. Open the URL shown with the result.
+4. Open an app row to deploy a newer revision, read its container logs, or return to an available previous revision. The operation panel also shows the build log and a suggested next step after a failure.
+
+Bover polls container health before switching traffic and keeps the active slot live if the candidate fails. If a Caddy reload fails during a dashboard deployment, Bover rechecks candidate health and retries the reload once, then restores the previous route file if the retry fails. After a successful switch, the dashboard retries the public health endpoint up to three times with normal TLS verification. If DNS, TLS or HTTP is still pending, **Volver a comprobar URL** repeats that check without rebuilding. The dashboard checks the configured health path and shows the app's base URL.
+
+Dashboard operation logs are kept in memory while the local process runs. Reloading the tab recovers the execution. Bover's deployment history remains on the node. If an SSH connection drops during a write, refresh the fleet to check the active revision before repeating the operation.
+
+### Monitor the fleet
+
+The collector reads the existing Bover SQLite database and application state.
 
 - **Incidents** link to the affected node, app, or infrastructure. Application health comes from the active Docker container and its health check when configured. Caddy health checks the admin API inside its container.
 - **Resources** show a live host snapshot and observed per-app means for CPU, RAM, and disk footprint over 1 hour, 24 hours, or 7 days. App CPU uses Docker's scale, where 100% is one logical core. Gaps represent missing samples.

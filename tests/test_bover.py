@@ -68,6 +68,51 @@ class TestPortableManagedSecrets(unittest.TestCase):
             materialize.assert_not_called()
 
 
+class TestDeploymentRollback(unittest.TestCase):
+    def test_rollback_starts_the_retained_revision_and_keeps_it_active(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            name = "demo-app"
+            older, newer = "a" * 64, "b" * 64
+            with (patch.object(bover_mod, "APPS_DIR", apps),
+                  patch.object(bover_mod, "CONF_DIR", apps / "routes"),
+                  patch.object(bover_mod, "DRAIN_SECONDS", 0),
+                  patch.object(bover_mod, "DB_PATH", apps / "test.db"),
+                  patch.object(bover_mod, "get_or_create_app_user", return_value=("app_demo", 2001)),
+                  patch.object(bover_mod, "git_sync") as sync,
+                  patch.object(bover_mod, "run_healthcheck", return_value=True) as health,
+                  patch.object(bover_mod, "reload_caddy", side_effect=[RuntimeError("busy"), None]) as reload,
+                  patch.object(bover_mod, "_dashboard_progress", True),
+                  patch.object(bover_mod.time, "sleep"),
+                  patch.object(bover_mod, "enable_app_systemd"),
+                  patch.object(bover_mod, "notify_deploy_success"),
+                  patch.object(bover_mod, "reconcile_app_permissions"),
+                  patch.object(bover_mod, "refresh_docker_cache"),
+                  patch.object(bover_mod, "run_cmd", return_value="") as command,
+                  patch.object(bover_mod, "slot_container_ids",
+                               side_effect=lambda _name, slot, _main: [older if slot == "blue" else newer])):
+                bover_mod.save_app_config(name, {"domain": "demo.example.net", "port": 8080})
+                bover_mod.save_app_state(name, {
+                    "active_slot": "green", "container": "demo-app-green", "commit": "2222222",
+                    "previous": {"slot": "blue", "container": "demo-app-blue", "commit": "1111111",
+                                 "containers": [older], "port": 8081, "healthcheck": "/health"},
+                })
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertTrue(bover_mod.rollback_app(name))
+                self.assertIn("LAMO_STEP route recovered", output.getvalue())
+                state = bover_mod.load_app_state(name)
+                self.assertEqual((state["active_slot"], state["commit"]), ("blue", "1111111"))
+                self.assertEqual(state["rollback_from"], "2222222")
+                self.assertEqual(state["previous"]["containers"], [newer])
+                self.assertIn("demo-app-blue:8081", (apps / "routes" / "demo-app.caddy").read_text())
+                sync.assert_not_called()
+                health.assert_called_with("demo-app-blue", 8081, "/health", timeout=30)
+                self.assertEqual(reload.call_count, 2)
+                command.assert_any_call(["docker", "start", "--", older])
+                command.assert_any_call(["docker", "stop", "--", newer])
+                self.assertFalse(any("build" in call.args[0] for call in command.call_args_list))
+
+
 class TestAppEnvironment(unittest.TestCase):
     def test_atomically_updates_read_only_existing_environment(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1265,8 +1310,8 @@ class TestBoverCronScheduler(unittest.TestCase):
 class TestGatewayMaintenanceLock(unittest.TestCase):
     def test_gateway_maintenance_waits_for_deploys_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bover_mod, "APPS_DIR", Path(tmp)):
-            with bover_mod.gateway_lock() as demo-api, bover_mod.gateway_lock() as demo-worker:
-                self.assertTrue(demo-api and demo-worker)
+            with bover_mod.gateway_lock() as first, bover_mod.gateway_lock() as second:
+                self.assertTrue(first and second)
                 with bover_mod.gateway_lock(exclusive=True) as maintenance:
                     self.assertFalse(maintenance)
 
@@ -1295,12 +1340,12 @@ class TestGatewayMaintenanceLock(unittest.TestCase):
             with bover_mod.gateway_lock(exclusive=True) as maintenance:
                 self.assertTrue(maintenance)
                 self.assertIsNone(bover_mod.deploy_app("demo-api", triggered_by="autodeploy"))
-                manual = pool.submit(bover_mod.deploy_app, "demo-worker", resume=True)
+                manual = pool.submit(bover_mod.deploy_app, "demo-app", resume=True)
                 self.assertTrue(waiting.wait(timeout=3))
                 deploy.assert_not_called()
 
             self.assertTrue(manual.result(timeout=3))
-            deploy.assert_called_once_with("demo-worker", False, "cli", True, None)
+            deploy.assert_called_once_with("demo-app", False, "cli", True, None)
             self.assertTrue(bover_mod.deploy_app("demo-api", triggered_by="autodeploy"))
             deploy.assert_called_with("demo-api", False, "autodeploy", False, None)
 

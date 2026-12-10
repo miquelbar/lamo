@@ -2415,6 +2415,27 @@ def dependency_deploy_allowed(app_dir, window, deployed, candidate):
     return provenance.isdisjoint({"dependencies", DEPENDABOT_EMAIL})
 
 
+_dashboard_progress = False
+
+
+def report_dashboard_step(step, status="running"):
+    if _dashboard_progress:
+        print(f"LAMO_STEP {step} {status}", flush=True)
+
+
+def slot_container_ids(name, slot, main):
+    """Resolve the exact containers owned by a slot, including Compose sidecars."""
+    project = f"{name}-{slot}"
+    main = validate_container_name_for_app(name, main, fallback_slot=slot)
+    container_id = run_cmd(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", "--", main],
+                           capture=True, check=False)
+    if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+        return []
+    services = run_cmd(["docker", "ps", "-aq", "--no-trunc", "--filter",
+                        f"label=com.docker.compose.project={project}"], capture=True, check=False).split()
+    return sorted({container_id, *(value for value in services if re.fullmatch(r"[a-f0-9]{64}", value))})
+
+
 @guard_volume_maintenance
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):
     """Wait for Caddy maintenance, or let the next automatic poll retry."""
@@ -2493,7 +2514,7 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                 return None
             revision = requested_commit
 
-        if existing_journal and (resume or triggered_by != "rollback"):
+        if existing_journal and (resume or triggered_by != "rollback" or existing_journal.get("triggered_by") == "rollback"):
             init_db()
             journal = existing_journal
             phase = journal.get("phase", "git_sync")
@@ -2524,7 +2545,7 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
             current_slot = state.get("active_slot")
             target_slot = "green" if current_slot == "blue" else "blue"
             target_container = f"{name}-{target_slot}"
-            old_container = f"{name}-{current_slot}" if current_slot else None
+            old_container = validate_container_name_for_app(name, state.get("container"), fallback_slot=current_slot) if current_slot else None
             phase = "git_sync"
             commit = requested_commit or "n/a"
             commit_msg = ""
@@ -2543,6 +2564,18 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                 "deploy_id": None,
                 "started_at": int(time.time()),
             }
+            if triggered_by == "rollback":
+                previous = state.get("previous")
+                if (existing_journal or not current_slot or not isinstance(previous, dict)
+                        or previous.get("slot") != target_slot):
+                    print(f"ERROR: No available previous deployment for '{name}'.")
+                    return False
+                target_container = validate_container_name_for_app(name, previous.get("container"), fallback_slot=target_slot)
+                containers = slot_container_ids(name, target_slot, target_container)
+                if not containers or containers != previous.get("containers"):
+                    print(f"ERROR: The previous deployment containers for '{name}' are no longer available.")
+                    return False
+                journal.update(target_container=target_container, rollback=previous)
             if revision:
                 journal["requested_revision"] = revision
             save_deploy_journal(name, journal)
@@ -2551,6 +2584,10 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
             print("=" * 80)
 
         phase_idx = PHASE_ORDER.index(phase)
+        rollback = journal.get("rollback")
+        if rollback:
+            port = validate_port(rollback["port"])
+            health_path = validate_health_path(rollback["healthcheck"])
         app_user, app_uid = get_or_create_app_user(name)
         compose_file = app_dir / "docker-compose.yml"
         override_file = app_dir / f".lamo-override-{target_slot}.yml"
@@ -2559,12 +2596,15 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
         # PHASE 1: GIT SYNC
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("git_sync"):
+            report_dashboard_step("git")
             if not deploy_id:
                 deploy_id = record_deployment_start(name, commit, commit_msg, target_slot, triggered_by, domain)
                 journal["deploy_id"] = deploy_id
                 save_deploy_journal(name, journal)
             try:
-                if revision and not no_pull:
+                if rollback:
+                    commit, commit_msg = rollback["commit"], ""
+                elif revision and not no_pull:
                     commit, commit_msg = git_sync(app_dir, repo, branch, revision=revision)
                 elif not no_pull:
                     commit, commit_msg = git_sync(app_dir, repo, branch)
@@ -2574,7 +2614,8 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                         commit = run_cmd("git rev-parse --short HEAD", capture=True, cwd=app_dir)
                         commit_msg = run_cmd("git log -1 --pretty=%B", capture=True, cwd=app_dir).split("\n")[0]
                 record_deployment_commit(deploy_id, commit, commit_msg)
-                sync_repo_crons(name, app_dir)
+                if not rollback:
+                    sync_repo_crons(name, app_dir)
             except Exception as e:
                 if _is_interrupted_by_shutdown(e):
                     print(f"==> [INTERRUPT] Git sync interrupted by system shutdown; journal kept at 'git_sync'.")
@@ -2609,8 +2650,32 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
         # ------------------------------------------------------------------
         # PHASE 2: BUILD & LAUNCH TARGET SLOT
         # ------------------------------------------------------------------
-        if phase_idx <= PHASE_ORDER.index("build"):
+        if phase_idx <= PHASE_ORDER.index("build") and rollback:
+            report_dashboard_step("build")
+            containers = slot_container_ids(name, target_slot, target_container)
+            if not containers or containers != rollback["containers"]:
+                record_deployment_finish(deploy_id, "FAILED", error_message="Previous containers are unavailable")
+                clear_deploy_journal(name)
+                return False
+            print(f"==> Starting retained slot '{target_slot}' for commit {commit}...")
             try:
+                run_cmd(["docker", "start", "--", *containers])
+            except subprocess.CalledProcessError:
+                run_cmd(["docker", "stop", "--", *containers], check=False)
+                record_deployment_finish(deploy_id, "FAILED", error_message="Could not start the previous containers")
+                clear_deploy_journal(name)
+                return False
+            journal["phase"] = "healthcheck"
+            save_deploy_journal(name, journal)
+        elif phase_idx <= PHASE_ORDER.index("build"):
+            report_dashboard_step("build")
+            try:
+                previous = state.pop("previous", None)
+                if previous:
+                    old_ids = slot_container_ids(name, target_slot, previous.get("container"))
+                    if old_ids and old_ids == previous.get("containers"):
+                        run_cmd(["docker", "rm", "--", *old_ids])
+                    save_app_state(name, state)
                 app_net = ensure_app_network(name)
                 proxy_ips = caddy_proxy_ips(app_net) if cfg.get("trust_caddy_proxy") is True else ""
                 # Computational resource limits: defaults to 0.5 CPU and 512m RAM if not specified
@@ -2645,8 +2710,8 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                 if use_compose:
                     all_svcs = validate_and_enumerate_compose_services(compose_file, app_dir, cfg)
                     main_svc = cfg.get("service") or all_svcs[0]
-                    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", str(main_svc)):
-                        raise ValueError(f"Invalid Compose main service name: {main_svc!r}")
+                    if main_svc not in all_svcs:
+                        raise ValueError(f"Compose service {main_svc!r} is not available in this revision")
 
                     # Collect environment files: server-wide shared first, then app-specific
                     shared_env = APPS_DIR / "shared" / ".env"
@@ -2805,10 +2870,16 @@ networks:
         # PHASE 3: HEALTHCHECK
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("healthcheck"):
+            report_dashboard_step("health")
             if phase_idx == PHASE_ORDER.index("healthcheck"):
                 # Resumed directly at healthcheck after a reboot: ensure target container is started without rebuilding
                 print(f"==> Ensuring already-built target container '{target_container}' is running...")
-                if compose_file.exists() and override_file.exists():
+                if rollback:
+                    containers = slot_container_ids(name, target_slot, target_container)
+                    if not containers or containers != rollback["containers"]:
+                        raise RuntimeError("The previous deployment containers are no longer available")
+                    run_cmd(["docker", "start", "--", *containers])
+                elif compose_file.exists() and override_file.exists():
                     run_cmd(["docker", "compose", "-p", f"{name}-{target_slot}", "-f", compose_file.name, "-f", override_file.name, "up", "-d"], cwd=app_dir)
                 else:
                     run_cmd(["docker", "start", target_container], check=False)
@@ -2830,13 +2901,18 @@ networks:
                 clear_deploy_journal(name)
 
                 print(f"==> Tearing down failed container '{target_container}'...")
-                if compose_file.exists() and override_file.exists():
+                if rollback:
+                    containers = slot_container_ids(name, target_slot, target_container)
+                    if containers and containers == rollback["containers"]:
+                        run_cmd(["docker", "stop", "--", *containers], check=False)
+                elif compose_file.exists() and override_file.exists():
                     run_cmd(["docker", "compose", "-p", f"{name}-{target_slot}", "-f", compose_file.name, "-f", override_file.name, "down"], cwd=app_dir, check=False)
                 else:
                     run_cmd(["docker", "rm", "-f", target_container], check=False)
 
                 if current_slot:
                     print(f"==> Existing slot '{current_slot}' remains live and serving traffic. Zero downtime maintained.")
+                    report_dashboard_step("health", "protected")
                 if triggered_by == "autodeploy":
                     return False
                 sys.exit(1)
@@ -2848,12 +2924,21 @@ networks:
         # PHASE 4: SWITCH TRAFFIC IN CADDY & PERSIST STATE IMMEDIATELY
         # ------------------------------------------------------------------
         if phase_idx <= PHASE_ORDER.index("switch_traffic"):
+            report_dashboard_step("route")
             print(f"==> Routing traffic in Caddy to '{target_container}:{port}'...")
             try:
                 if phase == "switch_traffic" and not run_healthcheck(
                     target_container, port, health_path, timeout=health_timeout,
                 ):
                     raise RuntimeError("The target container failed its health check before resuming the switch")
+                if "previous" not in journal:
+                    previous_ids = slot_container_ids(name, current_slot, old_container) if old_container else []
+                    journal["previous"] = {
+                        "slot": current_slot, "container": old_container, "containers": previous_ids,
+                        "commit": state.get("commit") or "n/a", "port": state.get("port") or port,
+                        "healthcheck": state.get("healthcheck") or cfg.get("healthcheck", "/"),
+                    } if previous_ids else None
+                    save_deploy_journal(name, journal)
                 CONF_DIR.mkdir(parents=True, exist_ok=True)
                 caddy_file = CONF_DIR / f"{name}.caddy"
                 prev_caddy = caddy_file.read_bytes() if caddy_file.exists() else None
@@ -2866,7 +2951,17 @@ networks:
                 )
                 _atomic_write_text(caddy_file, new_rule, mode=0o644)
                 try:
-                    reload_caddy(strict=True)
+                    try:
+                        reload_caddy(strict=True)
+                    except (RuntimeError, subprocess.SubprocessError):
+                        if not _dashboard_progress:
+                            raise
+                        report_dashboard_step("route", "recovering")
+                        time.sleep(2)
+                        if not run_healthcheck(target_container, port, health_path, timeout=health_timeout):
+                            raise RuntimeError("The target stopped responding before retrying the Caddy reload")
+                        reload_caddy(strict=True)
+                        report_dashboard_step("route", "recovered")
                 except Exception:
                     if prev_caddy is None:
                         caddy_file.unlink(missing_ok=True)
@@ -2874,6 +2969,8 @@ networks:
                         caddy_file.write_bytes(prev_caddy)
                     raise
             except Exception as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                    print(exc.stderr.rstrip(), file=sys.stderr)
                 print(f"[DEPLOYMENT FAILED] Could not switch traffic for '{name}': {exc}", file=sys.stderr)
                 error = "No se pudo activar la nueva ruta en Caddy. Bover volverá a intentarlo."
                 record_deployment_finish(deploy_id, "FAILED", error_message=error)
@@ -2887,10 +2984,18 @@ networks:
                 "active_slot": target_slot,
                 "container": target_container,
                 "port": port,
+                "healthcheck": health_path,
                 "domain": domain,
                 "commit": commit,
                 "deployed_at": int(time.time()),
             }
+            containers = slot_container_ids(name, target_slot, target_container)
+            if containers:
+                new_state["containers"] = containers
+            if journal.get("previous"):
+                new_state["previous"] = journal["previous"]
+                if rollback:
+                    new_state["rollback_from"] = journal["previous"]["commit"]
             save_app_state(name, new_state)
             enable_app_systemd(name)
 
@@ -2900,16 +3005,21 @@ networks:
         # ------------------------------------------------------------------
         # PHASE 5: DRAIN OLD SLOT, AUDIT LOG & PRUNE
         # ------------------------------------------------------------------
+        report_dashboard_step("finalize")
         if old_container and old_container != target_container:
             print(f"==> Draining connections ({DRAIN_SECONDS}s) before stopping old slot '{old_container}'...")
             time.sleep(DRAIN_SECONDS)
             old_override = app_dir / f".lamo-override-{current_slot}.yml"
-            if compose_file.exists() and old_override.exists():
+            if journal.get("previous"):
+                previous_ids = slot_container_ids(name, current_slot, old_container)
+                if previous_ids and previous_ids == journal["previous"]["containers"]:
+                    run_cmd(["docker", "stop", "--", *previous_ids])
+            elif compose_file.exists() and old_override.exists():
                 run_cmd(["docker", "compose", "-p", f"{name}-{current_slot}", "-f", compose_file.name, "-f", old_override.name, "down"], cwd=app_dir, check=False)
             else:
                 run_cmd(["docker", "stop", old_container], check=False)
                 run_cmd(["docker", "rm", old_container], check=False)
-            print(f"==> Old slot '{old_container}' decommissioned.")
+            print(f"==> Old slot '{old_container}' stopped.")
 
         # Record success in SQLite & alert Telegram
         status_label = "ROLLBACK" if triggered_by == "rollback" else "SUCCESS"
@@ -2963,7 +3073,12 @@ def start_app(name: str):
     compose_file = app_dir / "docker-compose.yml"
     override_file = app_dir / f".lamo-override-{slot}.yml"
 
-    if compose_file.exists() and override_file.exists():
+    containers = slot_container_ids(name, slot, container) if state.get("containers") else []
+    if containers and containers == state["containers"]:
+        run_cmd(["docker", "start", "--", *containers])
+    elif state.get("rollback_from"):
+        raise ValueError(f"The rolled-back containers for '{name}' are no longer available. Deploy to recreate them.")
+    elif compose_file.exists() and override_file.exists():
         run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose_file.name, "-f", override_file.name, "up", "-d"], cwd=app_dir)
     else:
         run_cmd(["docker", "start", container], check=False)
@@ -2981,7 +3096,7 @@ def start_app(name: str):
             start_new_session=True,
             close_fds=True,
         )
-    elif not journal:
+    elif not journal and not state.get("previous"):
         # Clean up any orphan inactive slot container if no deployment is in progress
         inactive_slot = "green" if slot == "blue" else "blue"
         inactive_container = f"{name}-{inactive_slot}"
@@ -3006,7 +3121,11 @@ def stop_app(name: str):
     compose_file = app_dir / "docker-compose.yml"
     override_file = app_dir / f".lamo-override-{slot}.yml"
 
-    if compose_file.exists() and override_file.exists():
+    if state.get("containers"):
+        containers = slot_container_ids(name, slot, state.get("container"))
+        if containers:
+            run_cmd(["docker", "stop", "--", *containers])
+    elif compose_file.exists() and override_file.exists():
         run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose_file.name, "-f", override_file.name, "down"], cwd=app_dir)
     else:
         run_cmd(["docker", "stop", f"{name}-blue", f"{name}-green"], check=False)
@@ -3017,14 +3136,6 @@ def stop_app(name: str):
 def rollback_app(name: str):
     """Roll back to the previous deployment slot."""
     validate_app_name(name)
-    state = load_app_state(name)
-    current_slot = state.get("active_slot")
-    if not current_slot:
-        print(f"ERROR: No previous deployment state found for '{name}'.")
-        return
-
-    target_slot = "green" if current_slot == "blue" else "blue"
-    print(f"==> Rolling back '{name}' from slot '{current_slot}' to slot '{target_slot}'...")
     return deploy_app(name, no_pull=True, triggered_by="rollback")
 
 
@@ -3076,9 +3187,9 @@ def prune_app_versions(name, keep_versions=3):
     to_prune = app_image_ids[keep:]
 
     # Retrieve all image IDs and repo:tag currently used by any running container across the system
-    running_ancestors = set(run_cmd("docker ps --format '{{.Image}}'", capture=True).split())
+    running_ancestors = set(run_cmd("docker ps -a --format '{{.Image}}'", capture=True).split())
     try:
-        running_ids = set(run_cmd("docker ps --format '{{.ImageID}}'", capture=True).split())
+        running_ids = set(run_cmd("docker ps -a --format '{{.ImageID}}'", capture=True).split())
     except Exception:
         running_ids = set()
 
@@ -3094,7 +3205,7 @@ def prune_app_versions(name, keep_versions=3):
         tag_display = ", ".join(tags) if tags else old_id[:12]
         print(f"  [-] Pruning retired image version: {tag_display} ({old_id[:12]})")
         try:
-            run_cmd(f"docker rmi -f {old_id} >/dev/null 2>&1 || true")
+            run_cmd(["docker", "rmi", "--", old_id])
             pruned += 1
         except Exception:
             pass
@@ -3295,9 +3406,10 @@ def remove_app(name, keep_data=False, force=False):
     for slot in ["blue", "green"]:
         override = app_dir / f".lamo-override-{slot}.yml"
         compose = app_dir / "docker-compose.yml"
+        containers = slot_container_ids(name, slot, f"{name}-{slot}")
         if compose.exists() and override.exists():
             run_cmd(["docker", "compose", "-p", f"{name}-{slot}", "-f", compose.name, "-f", override.name, "down"], cwd=app_dir, check=False)
-        run_cmd(["docker", "rm", "-f", f"{name}-{slot}"], check=False)
+        run_cmd(["docker", "rm", "-f", "--", *(containers or [f"{name}-{slot}"])], check=False)
 
     # 2. Remove Caddy routing and hot-reload
     print(f"==> [2/6] Removing Caddy ALB routing rule...")
@@ -3468,11 +3580,14 @@ def check_autodeploy():
 
         state = load_app_state(name)
         deployed_commit = (state.get("commit") or "").strip()
+        rollback_from = state.get("rollback_from")
 
         if not deployed_commit and (app_dir / ".git").exists():
             deployed_commit = run_cmd(_safe_git_argv("rev-parse", "--short", "HEAD"), capture=True, cwd=app_dir)
 
-        if remote_sha and remote_sha != deployed_commit:
+        if isinstance(rollback_from, str) and rollback_from and candidate.startswith(rollback_from):
+            continue
+        if not deployed_commit or not candidate.startswith(deployed_commit):
             windowed = data.get("dependency_deploy_window") is not None
             if not windowed:
                 print(f"[AutoDeploy] New commit detected on '{name}' ({branch}): {deployed_commit or 'initial'} -> {remote_sha}")
@@ -5522,14 +5637,14 @@ def show_visits(target_app=None):
 # 6. APP REGISTRATION, WIZARD, SYNC & LISTING
 # ==============================================================================
 
-def detect_project_type_and_port(app_dir):
+def detect_project_type_and_port(app_dir, compose_names=("docker-compose.yml", "docker-compose.yaml", "compose.yaml")):
     """Auto-detect runtime type, internal port, and healthcheck path from repo files."""
     detected_type = "Docker"
     detected_port = 8080
     detected_path = "/"
 
     # 1. Check docker-compose.yml
-    for cfile in ["docker-compose.yml", "docker-compose.yaml", "compose.yaml"]:
+    for cfile in compose_names:
         cp = app_dir / cfile
         if cp.exists():
             detected_type = "Docker Compose"
@@ -5576,7 +5691,7 @@ def detect_project_type_and_port(app_dir):
     return detected_type, detected_port, detected_path
 
 
-def setup_deploy_key_for_repo(repo_url, app_name):
+def setup_deploy_key_for_repo(repo_url, app_name, *, report=None):
     """Ensure an ed25519 deploy key exists for this repo and verify GitHub access safely (shell=False)."""
     validate_app_name(app_name)
     repo_url = validate_repo_url(repo_url)
@@ -5651,6 +5766,7 @@ Host {alias_host}
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        **({"timeout": 25, "stdin": subprocess.DEVNULL} if report is not None else {}),
     )
 
     if res.returncode != 0:
@@ -5658,6 +5774,12 @@ Host {alias_host}
         repo_match = re.search(r'[:/]([^/]+/[^/]+?)(?:\.git)?$', repo_url)
         gh_path = repo_match.group(1) if repo_match else app_name
         settings_url = f"https://github.com/{gh_path}/settings/keys"
+
+        if report is not None:
+            if "Permission denied (publickey)" not in res.stderr and "Repository not found" not in res.stderr:
+                raise ValueError(res.stderr.strip() or "GitHub repository access could not be verified")
+            report.update(status="key_required", key=pub_key, settings_url=settings_url)
+            return None
 
         print("")
         print("=" * 80)
@@ -5802,7 +5924,7 @@ def update_app_source(name, repo=None, branch=None, builder=None, auto_deploy=No
     save_app_config(name, cfg)
 
 
-def add_app(name: str, domain: str, port: int, repo: Optional[str] = None, branch: str = "master", healthcheck: str = "/", auto_deploy: bool = False, keep_versions: int = 3, cpu: float = 0.5, memory: str = "512m", app_type: str = "auto", redirects: Optional[Union[str, List[str]]] = None, data_dir: Optional[str] = None):
+def add_app(name: str, domain: str, port: int, repo: Optional[str] = None, branch: str = "master", healthcheck: str = "/", auto_deploy: bool = False, keep_versions: int = 3, cpu: float = 0.5, memory: str = "512m", app_type: str = "auto", redirects: Optional[Union[str, List[str]]] = None, data_dir: Optional[str] = None, *, deploy=True, dashboard_registration=None, service=None):
     """Register or update an application configuration with strict validation and resource limits."""
     validate_app_name(name)
     app_dir = APPS_DIR / name
@@ -5843,6 +5965,10 @@ def add_app(name: str, domain: str, port: int, repo: Optional[str] = None, branc
     }
     if existing_crons:
         app_data["crons"] = existing_crons
+    if dashboard_registration:
+        app_data["dashboard_registration"] = dashboard_registration
+    if service:
+        app_data["service"] = service
     if app_type and app_type != "auto":
         app_data["type"] = app_type
     if repo:
@@ -5860,7 +5986,100 @@ def add_app(name: str, domain: str, port: int, repo: Optional[str] = None, branc
     print(f"Configuration saved: {config_file}")
 
     # Initial deployment
-    deploy_app(name, no_pull=False if repo else True)
+    if deploy:
+        return deploy_app(name, no_pull=not repo)
+
+
+def dashboard_source(name, repo, branch):
+    """Validate a new dashboard app and set up its dedicated GitHub key."""
+    validate_app_name(name)
+    branch = validate_git_branch(branch)
+    if not re.fullmatch(r"git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git", repo):
+        raise ValueError("Use a GitHub SSH URL such as git@github.com:owner/repository.git")
+    if os.path.lexists(APPS_DIR / name):
+        raise ValueError(f"Application directory '{name}' already exists. Use the existing application.")
+    report = {}
+    adjusted_repo = setup_deploy_key_for_repo(repo, name, report=report)
+    return adjusted_repo, branch, report
+
+
+def dashboard_prepare(name, repo, branch):
+    report_dashboard_step("source")
+    adjusted_repo, branch, report = dashboard_source(name, repo, branch)
+    if adjusted_repo is None:
+        return report
+    report_dashboard_step("inspect")
+    with tempfile.TemporaryDirectory(prefix="bover-source-") as directory:
+        checkout = Path(directory) / "source"
+        run_cmd(_safe_git_argv("clone", "--depth", "1", "--single-branch", "--branch", branch, "--", adjusted_repo, str(checkout)),
+                timeout=90)
+        compose = checkout / "docker-compose.yml"
+        services = []
+        if compose.is_file() and not compose.is_symlink():
+            builder = "compose"
+            services = validate_and_enumerate_compose_services(compose, checkout, {})
+        elif (checkout / "Dockerfile").is_file() and not (checkout / "Dockerfile").is_symlink():
+            builder = "dockerfile"
+        else:
+            raise ValueError("This branch needs a Dockerfile or docker-compose.yml at its root")
+        _, port, healthcheck = detect_project_type_and_port(checkout, ("docker-compose.yml",))
+        return {"status": "ready", "builder": builder, "port": validate_port(port), "services": services,
+                "healthcheck": healthcheck,
+                "commit": run_cmd(_safe_git_argv("rev-parse", "HEAD"), cwd=checkout, capture=True)}
+
+
+def dashboard_create(name, repo, branch, domain, port, healthcheck, builder, registration, service=None):
+    report_dashboard_step("register")
+    domain = _validate_caddy_domain(domain).lower()
+    if domain == "localhost" or domain.startswith("*."):
+        raise ValueError("Use a public hostname for the application")
+    port = validate_port(port)
+    healthcheck = validate_health_path(healthcheck)
+    if not re.fullmatch(r"[a-f0-9]{32}", registration):
+        raise ValueError("Invalid registration ID")
+    if builder == "compose" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", service or ""):
+        raise ValueError("Select the Compose service to expose")
+    existing = load_app_config(name)
+    if existing and existing.get("dashboard_registration") == registration:
+        return deploy_app(name, triggered_by="dashboard")
+    adjusted_repo, branch, _ = dashboard_source(name, repo, branch)
+    if adjusted_repo is None:
+        raise ValueError("GitHub repository access has changed. Check the source again.")
+    # Reserve the name and domain before writing the manifest. The deploy can
+    # then use the regular gateway and application locks.
+    with gateway_lock(exclusive=True, wait=True) as acquired:
+        if not acquired:
+            raise ValueError("Gateway maintenance is deferred. Finish pending deployments and retry.")
+        claimed = {configured.lower().rstrip(".") for configured in get_caddy_routed_domains()
+                   if isinstance(configured, str)}
+        if domain in claimed:
+            raise ValueError(f"The domain '{domain}' is already configured on this node")
+        (APPS_DIR / name).mkdir(mode=0o700)
+        try:
+            add_app(name, domain, port, repo=adjusted_repo, branch=branch, healthcheck=healthcheck,
+                    app_type=builder, deploy=False, dashboard_registration=registration, service=service)
+        except Exception:
+            app_dir = APPS_DIR / name
+            if not (app_dir / "app.json").exists():
+                (app_dir / ".env").unlink(missing_ok=True)
+                try:
+                    app_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+    return deploy_app(name, triggered_by="dashboard")
+
+
+def dashboard_release(name):
+    state = load_app_state(name)
+    if not state.get("active_slot"):
+        raise ValueError(f"No active deployment for '{name}'")
+    domain = _validate_caddy_domain(state["domain"])
+    if domain == "localhost" or domain.startswith("*."):
+        raise ValueError("This application does not have a public hostname")
+    print("LAMO_RELEASE " + json.dumps({"domain": domain, "commit": state.get("commit"),
+                                       "slot": state["active_slot"],
+                                       "healthcheck": validate_health_path(state.get("healthcheck"))}))
 
 
 def sync_all():
@@ -5952,7 +6171,7 @@ def logs_app(name: str, lines: int = 100, follow: bool = False):
     if follow:
         cmd.append("-f")
     cmd.extend(["--", container])
-    subprocess.run(cmd)
+    return subprocess.run(cmd).returncode
 
 
 # ==============================================================================
@@ -9262,6 +9481,7 @@ def show_watchdog_status():
 # ==============================================================================
 
 def main():
+    global _dashboard_progress
     parser = argparse.ArgumentParser(
         description="bover (Es Bover) CLI - Node Runtime Worker & Container Deployer"
     )
@@ -9287,6 +9507,22 @@ def main():
     add_p.add_argument("--type", choices=["auto", "dockerfile", "compose"], default="auto", help="Build type (default: auto)")
     add_p.add_argument("--redirect", "--redirects", help="Domain(s) to redirect permanently to primary domain")
     add_p.add_argument("--data-dir", help="Custom host storage directory (e.g. /mnt/storage/app/data)")
+
+    panel = subparsers.add_parser("dashboard-app", help="Run an application operation from the local dashboard")
+    panel_commands = panel.add_subparsers(dest="action", required=True)
+    for action in ("prepare", "create", "deploy", "rollback", "logs", "verify"):
+        operation = panel_commands.add_parser(action)
+        operation.add_argument("name")
+        if action in ("prepare", "create"):
+            operation.add_argument("--repo", required=True)
+            operation.add_argument("--branch", required=True)
+        if action == "create":
+            operation.add_argument("--domain", required=True)
+            operation.add_argument("--port", type=int, required=True)
+            operation.add_argument("--healthcheck", required=True)
+            operation.add_argument("--builder", choices=("dockerfile", "compose"), required=True)
+            operation.add_argument("--registration", required=True)
+            operation.add_argument("--service")
 
     # prune
     prune_p = subparsers.add_parser("prune", help="Enforce version retention lifecycle and prune old images")
@@ -9527,6 +9763,32 @@ def main():
         apply_wildcard_dns(args.name)
     elif args.command == "caddy-dns-install":
         install_caddy_dns_gateway(prepare_only=args.prepare_only)
+    elif args.command == "dashboard-app":
+        _dashboard_progress = True
+        sys.stdout.reconfigure(line_buffering=True)
+        try:
+            if args.action == "prepare":
+                print("LAMO_SOURCE " + json.dumps(dashboard_prepare(args.name, args.repo, args.branch)))
+            elif args.action == "create":
+                if not dashboard_create(args.name, args.repo, args.branch, args.domain, args.port, args.healthcheck,
+                                        args.builder, args.registration, args.service):
+                    sys.exit(1)
+                dashboard_release(args.name)
+            elif args.action == "deploy":
+                if not deploy_app(args.name, triggered_by="dashboard"):
+                    sys.exit(1)
+                dashboard_release(args.name)
+            elif args.action == "rollback":
+                if not rollback_app(args.name):
+                    sys.exit(1)
+                dashboard_release(args.name)
+            elif args.action == "verify":
+                dashboard_release(args.name)
+            else:
+                sys.exit(logs_app(args.name, lines=200))
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
     elif args.command == "deploy":
         if deploy_app(args.name, no_pull=args.no_pull, resume=args.resume) is False:
             sys.exit(1)

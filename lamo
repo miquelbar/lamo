@@ -2285,7 +2285,7 @@ Examples:
         metavar="{setup,settings,node,app,telegram,dashboard}",
         help="Command to execute",
     )
-    dashboard = subparsers.add_parser("dashboard", help="Run the read-only fleet dashboard on localhost")
+    dashboard = subparsers.add_parser("dashboard", help="Run the local fleet dashboard and application operations")
     dashboard.add_argument("--port", type=int, default=8765, help="Local port (default: 8765)")
     dashboard.add_argument("--demo", action="store_true", help="Use synthetic data without connecting to servers")
     dashboard.add_argument("--demo-nodes", type=int, metavar="N", help="Demo fleet size from 1 to 200 (implies --demo)")

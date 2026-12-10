@@ -894,3 +894,25 @@ footer {
     .preview-kpis dd { font-size: 1.3rem; }
     .preview-cpu { height: 140px; }
 }
+
+.preview-deploy-steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+    gap: 0 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.preview-deploy-steps li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: .75rem;
+    border-top: 1px solid var(--border);
+    padding: .6rem 0;
+    font-size: .85rem;
+}
+
+.preview-deploy-steps strong { color: var(--ok); white-space: nowrap; }
+.preview-deploy-help { margin-top: .75rem; max-width: 65ch; font-size: .85rem; }

@@ -116,6 +116,7 @@ def application(value):
         "status": state(row.get("status")), "history": history(row.get("history")),
         "volumes": [volume(item) for item in items(row.get("volumes"), 128)], "traffic": traffic,
         "deployed": number(row.get("deployed"), MAX_TIMESTAMP), "commit": label(row.get("commit"), 128),
+        "rollback": row.get("rollback") is True,
         "attempt": attempt, "audit": audit(row["audit"]) if row.get("audit") is not None else None,
     }
 

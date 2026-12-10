@@ -5,10 +5,11 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts import dashboard, dashboard_security, dashboard_snapshot
+from scripts import dashboard, dashboard_operations, dashboard_security, dashboard_snapshot
 
 
 class DashboardHTTPTests(unittest.TestCase):
@@ -28,10 +29,10 @@ class DashboardHTTPTests(unittest.TestCase):
         self.server.server_close()
         self.worker.join()
 
-    def request(self, method, path, headers=None):
+    def request(self, method, path, headers=None, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         try:
-            connection.request(method, path, headers=headers or {})
+            connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
             return response.status, response.read()
         finally:
@@ -57,6 +58,85 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/fleet", {**self.auth, "Sec-Fetch-Site": "cross-site"})[0], 403)
         self.assertEqual(self.request("POST", "/api/refresh", {**self.auth, "Origin": "http://example.invalid"})[0], 403)
         self.assertEqual(self.collector.mock_calls, [])
+
+    def test_application_operations_require_a_token_and_same_origin(self):
+        body = json.dumps({"action": "deploy", "node": "vps-example", "name": "demo-app"})
+        path = "/api/operations"
+        origin = {"Origin": self.origin, "Content-Type": "application/json"}
+        self.assertEqual(self.request("GET", path)[0], 401)
+        self.assertEqual(self.request("POST", path, origin, body)[0], 401)
+        self.assertEqual(self.request("POST", path, self.auth, body)[0], 403)
+        self.collector.demo = True
+        self.assertEqual(self.request("POST", path, {**self.auth, **origin}, body)[0], 403)
+        self.collector.inventory.assert_not_called()
+
+
+class DashboardOperationTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = Mock(demo=False)
+        self.collector.inventory.return_value = {"vps-example": {}}
+        self.operations = dashboard_operations.Operations(self.collector)
+        self.request = {"action": "deploy", "node": "vps-example", "name": "demo-app"}
+
+    def finish(self, job):
+        for _ in range(100):
+            details = self.operations.detail(job["id"])
+            if details["status"] != "running":
+                return details
+            time.sleep(0.01)
+        self.fail("The dashboard operation did not finish")
+
+    def test_duplicate_deploy_is_refused_and_health_failure_is_recoverable(self):
+        ready = threading.Event()
+        release = threading.Event()
+
+        def ssh(_command, *, on_output, **_kwargs):
+            on_output(b"LAMO_DASHBOARD_CONNECTED\nLAMO_STEP build running\nLAMO_ST")
+            on_output(b"EP health running\nLAMO_STEP health protected\n")
+            ready.set()
+            release.wait(3)
+            return subprocess.CompletedProcess([], 1, "[DEPLOYMENT FAILED] Target failed healthcheck", "")
+
+        with (patch.object(dashboard_security, "ssh_command"),
+              patch.object(dashboard_security, "run_ssh", side_effect=ssh)):
+            job = self.operations.start(self.request)
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(self.operations.detail(job["id"])["step"], "health")
+                with self.assertRaises(dashboard_operations.OperationError) as error:
+                    self.operations.start(self.request)
+                self.assertEqual(error.exception.status, 409)
+            finally:
+                release.set()
+            result = self.finish(job)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["recovery"], {"step": "health", "status": "protected"})
+        self.assertIn("failed healthcheck", result["error"])
+
+    def test_public_failure_retries_only_the_url(self):
+        release = {"domain": "demo.example.net", "healthcheck": "/health", "commit": "1a2b3c4", "slot": "green"}
+        response = subprocess.CompletedProcess([], 0, "LAMO_RELEASE " + json.dumps(release), "")
+        with (patch.object(dashboard_security, "ssh_command", return_value=[]),
+              patch.object(dashboard_security, "run_ssh", return_value=response) as ssh,
+              patch.object(dashboard_operations, "_public_http", side_effect=[503, 503, 503, 200]),
+              patch.object(dashboard_operations, "PUBLIC_RETRY_DELAYS", (0, 0, 0))):
+            job = self.finish(self.operations.start(self.request))
+            self.assertEqual(job["status"], "warning")
+            self.assertEqual(job["release"]["url"], "https://demo.example.net")
+            again = self.finish(self.operations.start({"action": "retry", "operation": job["id"]}))
+        self.assertEqual(again["action"], "verify")
+        self.assertEqual(again["status"], "success")
+        self.assertEqual(again["release"]["http_status"], 200)
+        self.assertEqual(ssh.call_count, 2)
+
+    def test_public_verification_never_connects_to_private_addresses(self):
+        with (patch.object(dashboard_operations.socket, "getaddrinfo", return_value=[
+            (2, 1, 6, "", ("127.0.0.1", 443)),
+            (2, 1, 6, "", ("192.168.1.1", 443)),
+        ]), patch.object(dashboard_operations.socket, "create_connection") as connect):
+            with self.assertRaisesRegex(ValueError, "dirección IP pública"):
+                dashboard_operations._public_http("demo.example.net", "/health")
+            connect.assert_not_called()
 
 
 class DashboardTelemetryTests(unittest.TestCase):

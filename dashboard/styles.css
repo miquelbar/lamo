@@ -273,3 +273,26 @@ footer { padding: 16px 0 21px; color: var(--dim); font-size: 12px }
   .chart-controls, .activity .panel-head { flex-wrap: wrap }
   .chart-controls select { max-width: 100% }
 }
+
+.operation-card { border-top: 1px solid var(--line); padding: 18px; display: grid; gap: 12px; min-width: 0 }
+.operation-heading, .operation-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+.operation-heading { justify-content: space-between }
+.operation-heading h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere }
+.operation-heading select { max-width: 100%; min-width: 0; font-size: 13px }
+.primary-action { color: var(--accent); background: #302638; border-color: #66503a; font-weight: 650; white-space: normal }
+.setup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 12px }
+.setup-fields label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); min-width: 0 }
+.setup-fields :is(input, select) { width: 100%; min-width: 0; color: var(--text) }
+.setup-result { display: grid; gap: 8px; justify-items: start; font-size: 13px; min-width: 0 }
+.setup-result .setup-fields { width: 100% }
+.setup-result a, .operation-guidance { overflow-wrap: anywhere }
+.setup-result a { color: var(--blue) }
+.operation-state, .operation-guidance, .operation-card summary { font-size: 13px }
+.operation-guidance { color: var(--warn); max-width: 75ch }
+.operation-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 4px 16px; padding: 0; margin: 0; list-style: none }
+.operation-steps li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px }
+.operation-steps li[aria-current="step"] > span:first-child { color: var(--blue); font-weight: 650 }
+.operation-card pre { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--field); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; font-size: 12px }
+.operation-card details pre { margin-top: 10px; max-height: 18rem; overflow: auto }
+.operation-card summary { cursor: pointer; color: var(--muted) }
+.app-actions { display: inline-flex; margin: 5px 0 }

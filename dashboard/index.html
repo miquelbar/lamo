@@ -7,6 +7,7 @@
   <title>Lamo · Operaciones</title>
   <link rel="icon" href="/icon.png">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/operations.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -99,8 +100,53 @@
         <div class="filters">
           <input type="search" id="search" aria-label="Buscar aplicaciones" placeholder="Buscar app o dominio">
           <select id="node-filter" aria-label="Filtrar por nodo"><option value="">Todos los nodos</option></select>
+          <button type="button" class="primary-action" id="new-app" aria-expanded="false" aria-controls="app-setup" hidden>Nueva aplicación</button>
         </div>
       </header>
+      <form class="operation-card" id="app-setup" hidden>
+        <div class="operation-heading"><h3>Conectar repositorio</h3><button type="button" id="close-setup">Cerrar</button></div>
+        <div class="setup-fields">
+          <label>Nodo <select name="node" required></select></label>
+          <label>Nombre de la app <input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,31}" maxlength="32" placeholder="demo-app" spellcheck="false"></label>
+          <label>Repositorio GitHub (SSH) <input name="repo" required maxlength="250" placeholder="git@github.com:example/demo-app.git" spellcheck="false"></label>
+          <label>Rama <input name="branch" required maxlength="200" value="main" spellcheck="false"></label>
+        </div>
+        <div class="operation-actions"><button type="submit" id="check-source">Comprobar repositorio</button></div>
+        <p id="setup-error" class="bad" role="status" hidden></p>
+        <div id="deploy-key" class="setup-result" hidden>
+          <p>En GitHub, añade esta clave como deploy key de solo lectura y comprueba el repositorio de nuevo.</p>
+          <pre id="deploy-key-text" tabindex="0"></pre>
+          <a id="deploy-key-link" target="_blank" rel="noopener noreferrer">Abrir las deploy keys en GitHub</a>
+        </div>
+        <div id="app-settings" class="setup-result" hidden>
+          <p id="detected-source"></p>
+          <div class="setup-fields">
+            <label id="compose-service" hidden>Servicio web de Compose <select name="service" disabled></select></label>
+            <label>Dominio público <input name="domain" maxlength="253" placeholder="demo.example.com" spellcheck="false" disabled></label>
+            <label>Puerto interno <input name="port" type="number" min="1" max="65535" disabled></label>
+            <label>Ruta de health check <input name="healthcheck" maxlength="512" value="/" spellcheck="false" disabled></label>
+          </div>
+          <button type="button" class="primary-action" id="create-app">Registrar y desplegar</button>
+        </div>
+      </form>
+      <section class="operation-card" id="operation-panel" aria-labelledby="operation-title" hidden>
+        <div class="operation-heading">
+          <h3 id="operation-title" tabindex="-1">Operaciones</h3>
+          <select id="operation-history" aria-label="Ejecuciones recientes"></select>
+        </div>
+        <p class="operation-state" id="operation-status" role="status"></p>
+        <ul class="operation-steps" id="operation-steps" aria-label="Progreso de la operación"></ul>
+        <div class="setup-result" id="operation-release" hidden>
+          <p><strong>Dirección de la aplicación</strong></p>
+          <a id="operation-url" target="_blank" rel="noopener noreferrer"></a>
+          <p id="operation-revision"></p>
+        </div>
+        <p id="operation-guidance" class="operation-guidance" hidden></p>
+        <div class="operation-actions">
+          <button type="button" id="retry-operation" hidden>Reintentar</button>
+        </div>
+        <details id="operation-details"><summary>Registro de la operación</summary><pre id="operation-log" tabindex="0"></pre></details>
+      </section>
       <div class="table-wrap">
         <table class="app-table">
           <thead><tr>

@@ -1,4 +1,4 @@
-"""Local read-only HTTP server and background collector for Lamo."""
+"""Local HTTP server and background collector for Lamo."""
 
 import json
 import math
@@ -14,13 +14,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .dashboard_probe import BUCKETS, WINDOWS
-from . import dashboard_security, dashboard_snapshot
+from . import dashboard_operations, dashboard_security, dashboard_snapshot
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {
     "/": (ROOT / "dashboard/index.html", "text/html; charset=utf-8"),
     "/app.js": (ROOT / "dashboard/app.js", "text/javascript; charset=utf-8"),
+    "/operations.js": (ROOT / "dashboard/operations.js", "text/javascript; charset=utf-8"),
     "/styles.css": (ROOT / "dashboard/styles.css", "text/css; charset=utf-8"),
     "/icon.png": (ROOT / "assets/lamo-favicon-64x64.png", "image/png"),
 }
@@ -130,7 +131,7 @@ def demo_nodes(size=None):
     now = int(time.time())
     topology = [
         ("vps-east", 24, 53, 61, "healthy", 1824, ("demo-api", "demo-portal", "demo-jobs", "demo-files")),
-        ("vps-west", 41, 69, 78, "healthy", 361, ("demo-catalog", "demo-worker", "demo-status")),
+        ("vps-west", 41, 69, 78, "healthy", 361, ("demo-catalog", "demo-queue", "demo-status")),
         ("vps-north", 16, 44, 49, "healthy", 219, ("demo-reports", "demo-search")),
     ]
     if size is not None:
@@ -372,6 +373,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             data = self.server.collector.crowdsec_activity(name, window)
             self.respond(200, "application/json", json.dumps(data, allow_nan=False).encode())
+        elif self.path == "/api/operations":
+            self.operation_response(200, self.server.operations.list)
+        elif re.fullmatch(r"/api/operations/[a-f0-9]{32}", self.path):
+            self.operation_response(200, self.server.operations.detail, self.path.rsplit("/", 1)[1])
         elif self.path in ASSETS:
             path, content_type = ASSETS[self.path]
             self.respond(200, content_type, path.read_bytes())
@@ -388,13 +393,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 and self.headers.get_all("Content-Length", []) in ([], ["0"])):
             self.server.collector.request_refresh()
             self.respond(202, "application/json", b"{}")
+        elif self.path == "/api/operations":
+            sizes = self.headers.get_all("Content-Length", [])
+            if (self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Type") != ["application/json"]
+                    or len(sizes) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", sizes[0]) or int(sizes[0]) > 4096):
+                self.operation_response(400, lambda: {"error": "La solicitud debe contener JSON válido."})
+                return
+            deadline = threading.Timer(6, self.close_stalled_request)
+            deadline.start()
+            try:
+                data = json.loads(self.rfile.read(int(sizes[0])))
+            except (ValueError, RecursionError, OSError):
+                self.operation_response(400, lambda: {"error": "La solicitud debe contener JSON válido."})
+                return
+            finally:
+                deadline.cancel()
+            self.operation_response(202, self.server.operations.start, data)
         else:
             self.send_error(404)
+
+    def operation_response(self, status, callback, *args):
+        try:
+            data = callback(*args)
+        except dashboard_operations.OperationError as exc:
+            status, data = exc.status, {"error": str(exc)}
+        self.respond(status, "application/json", json.dumps(data, allow_nan=False).encode())
 
 
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, address, collector, token):
         self.collector = collector
+        self.operations = dashboard_operations.Operations(collector)
         self.authorization = f"Bearer {token}".encode("ascii")
         self.connections = threading.BoundedSemaphore(32)
         super().__init__(address, DashboardHandler)

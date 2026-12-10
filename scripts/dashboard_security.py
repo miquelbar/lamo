@@ -34,8 +34,8 @@ def ssh_command(config, identity_options, command):
     ]
 
 
-def run_ssh(command, *, timeout, input_text=None, limit=MAX_SSH_OUTPUT):
-    """Drain SSH pipes concurrently with one byte budget and wall-clock deadline."""
+def run_ssh(command, *, timeout, input_text=None, limit=MAX_SSH_OUTPUT, on_output=None):
+    """Drain SSH pipes with a deadline and a bounded response or streaming log tail."""
     data = memoryview(input_text.encode() if input_text is not None else b"")
     deadline = time.monotonic() + timeout
     with subprocess.Popen(command, stdin=subprocess.PIPE if data else subprocess.DEVNULL, start_new_session=True,
@@ -61,10 +61,14 @@ def run_ssh(command, *, timeout, input_text=None, limit=MAX_SSH_OUTPUT):
                         if data:
                             continue
                     else:
-                        chunk = os.read(key.fd, min(65536, limit - len(stdout) - len(stderr) + 1))
+                        size = 65536 if on_output else min(65536, limit - len(stdout) - len(stderr) + 1)
+                        chunk = os.read(key.fd, size)
                         if chunk:
                             key.data.extend(chunk)
-                            if len(stdout) + len(stderr) > limit:
+                            if on_output:
+                                del key.data[:-limit]
+                                on_output(chunk)
+                            elif len(stdout) + len(stderr) > limit:
                                 raise OutputLimitExceeded("SSH output exceeded the dashboard limit")
                             continue
                     streams.unregister(key.fileobj)

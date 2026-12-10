@@ -134,8 +134,8 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
 
         <section id="dashboard" class="shell dashboard-section" aria-labelledby="dashboard-heading">
             <div class="section-intro">
-                <h2 id="dashboard-heading">Your fleet at a glance</h2>
-                <p>Track node health, app resources, Caddy traffic, and CrowdSec activity from your workstation. Start the local dashboard with <code>python3 lamo dashboard</code>.</p>
+                <h2 id="dashboard-heading">Deploy and operate from your workstation</h2>
+                <p>Connect a GitHub repository, follow each deployment check, and open the verified HTTPS URL. The local dashboard also shows node health, app resources, Caddy traffic, and CrowdSec activity. Start it with <code>python3 lamo dashboard</code>.</p>
             </div>
 
             <div class="terminal dashboard-preview">
@@ -144,6 +144,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                     <div class="terminal-tabs" role="tablist" aria-label="Dashboard preview">
                         <button type="button" role="tab" id="preview-overview" aria-selected="true" aria-controls="preview-fleet-panel">Overview</button>
                         <button type="button" role="tab" id="preview-apps" aria-selected="false" aria-controls="preview-apps-panel" tabindex="-1">Applications</button>
+                        <button type="button" role="tab" id="preview-deploy" aria-selected="false" aria-controls="preview-deploy-panel" tabindex="-1">Deploy</button>
                         <button type="button" role="tab" id="preview-crowdsec" aria-selected="false" aria-controls="preview-crowdsec-panel" tabindex="-1">CrowdSec</button>
                     </div>
                 </div>
@@ -189,6 +190,22 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                             </table>
                         </div>
                         <div class="preview-foot"><strong>api.example.net</strong><span>Deployed at 14:32 · Revision <code>c08a7b3</code> · 1 high CVE in the last audit</span></div>
+                    </div>
+
+                    <div id="preview-deploy-panel" role="tabpanel" aria-labelledby="preview-deploy" tabindex="0" hidden>
+                        <div class="preview-panel-intro">
+                            <h3>Deploy demo-app</h3><span>vps-east · main · <code>1a2b3c4</code></span>
+                        </div>
+                        <ul class="preview-deploy-steps" aria-label="Sample deployment checks">
+                            <li><span>Connect to the node</span><strong>Passed</strong></li>
+                            <li><span>Fetch the Git revision</span><strong>Passed</strong></li>
+                            <li><span>Build and start the container</span><strong>Passed</strong></li>
+                            <li><span>Check container health</span><strong>Passed</strong></li>
+                            <li><span>Activate the Caddy route</span><strong>Passed</strong></li>
+                            <li><span>Check public HTTPS</span><strong>HTTP 200</strong></li>
+                        </ul>
+                        <div class="preview-foot"><strong>Application URL</strong><code>https://demo.example.net</code></div>
+                        <p class="preview-deploy-help">If the candidate fails its health check, Bover keeps the live revision serving. The dashboard shows the failed step, its log, and what to check before retrying.</p>
                     </div>
 
                     <div id="preview-crowdsec-panel" role="tabpanel" aria-labelledby="preview-crowdsec" tabindex="0" hidden>

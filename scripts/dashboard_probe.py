@@ -258,6 +258,7 @@ def collect_apps(bover, containers, docker_available, db, now, mounted):
             "slot": slot, "container": container, "status": container_status(containers.get(container), docker_available),
             "volumes": volumes, "traffic": traffic_snapshot(db, name, now), "history": resource_history(db, name, now),
             "deployed": deployed_at, "commit": state.get("commit"), "attempt": attempt, "audit": audit,
+            "rollback": isinstance(state.get("previous"), dict),
         })
     return apps
 

@@ -49,7 +49,7 @@ if (initialAccess !== null) history.replaceState(null, "", "/");
 async function panelFetch(path, options = {}) {
   const response = await fetch(path, {
     ...options,
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: { ...options.headers, Authorization: `Bearer ${accessToken}` },
     redirect: "error",
   });
   if (response.status === 401) {
@@ -472,6 +472,7 @@ function fillApps(revealKey) {
         <p><strong>Tráfico Caddy</strong> · ${traffic ? `Muestra de las 24 h previas a las ${clock.format(traffic.at * 1000)}` : "Sin muestras recientes"}</p>
         ${app.volumes.map(volume => `<p><strong>LUKS2</strong> · ${volumeLine(volume)}</p>`).join("")}
         <button type="button" data-chart="${escape(key)}">Ver consumo en el gráfico</button>
+        ${fleet.at && !fleet.demo ? appOperationButtons(app, key) : ""}
       </td></tr>`;
   }).join("") || `<tr><td class="empty" colspan="10">${node || search ? "Ninguna aplicación coincide con los filtros." :
     fleet.at ? "No hay aplicaciones detectadas en los nodos con telemetría." : "Esperando datos de aplicaciones…"}</td></tr>`;
@@ -603,6 +604,7 @@ function render() {
   options(byId("node-filter"), "Todos los nodos", fleet.nodes.map(node => [node.name, node.name]));
   options(byId("chart-app"), "Todas las apps", apps.map(app => [keyOf(app), `${app.name} · ${app.node}`]));
   activeChartApp = byId("chart-app").value;
+  syncOperationNodes();
   fillNodes();
   fillApps();
   fillInfra();

@@ -1744,10 +1744,15 @@ def declared_app_volumes(cfg: Dict[str, Any], app_dir: Path) -> List[str]:
 def is_luks2_mount(source: str, mapper: str) -> bool:
     """Match the exact mounted device to its kernel-reported LUKS2 mapper."""
     try:
-        device = run_cmd(
+        mount_devices = run_cmd(
             ["findmnt", "--noheadings", "--raw", "--output", "MAJ:MIN", "--mountpoint", source],
             capture=True, timeout=5,
         )
+        # systemd's writable bind can repeat the underlying mount.
+        devices = set(mount_devices.splitlines())
+        if len(devices) != 1:
+            return False
+        device = devices.pop()
         if not re.fullmatch(r"[0-9]+:[0-9]+", device):
             return False
         dm = Path("/sys/dev/block") / device / "dm"

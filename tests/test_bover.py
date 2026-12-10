@@ -315,6 +315,19 @@ class TestEncryptedAppVolumes(unittest.TestCase):
                             bover_mod.resolve_app_volumes(cfg, app_dir)
                 self.assertEqual(probe.call_args.args[0][-1], str(app_dir / "data"))
 
+    def test_mount_probe_requires_one_unique_device(self):
+        for output, ready in [
+            ("253:1\n253:1", True),
+            ("253:1\n253:2", False),
+            ("253:1\ninvalid", False),
+            ("", False),
+        ]:
+            with self.subTest(output=output):
+                with (patch.object(bover_mod, "run_cmd", return_value=output),
+                      patch.object(Path, "read_text", side_effect=["demo-data", "CRYPT-LUKS2-test"]) as sysfs):
+                    self.assertEqual(bover_mod.is_luks2_mount("/opt/apps/demo/data", "demo-data"), ready)
+                    self.assertEqual(sysfs.call_count, 2 if ready else 0)
+
     def test_volume_cutover_excludes_other_app_operations(self):
         with tempfile.TemporaryDirectory() as temp:
             apps = Path(temp)

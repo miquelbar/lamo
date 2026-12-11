@@ -135,7 +135,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
         <section id="dashboard" class="shell dashboard-section" aria-labelledby="dashboard-heading">
             <div class="section-intro">
                 <h2 id="dashboard-heading">Deploy and operate from your workstation</h2>
-                <p>Connect a GitHub repository, follow each deployment check, and open the verified HTTPS URL. The local dashboard also shows node health, app resources, Caddy traffic, and CrowdSec activity. Start it with <code>python3 lamo dashboard</code>.</p>
+                <p>Register a node with guided SSH verification, connect a GitHub repository, and follow each deployment check through to the verified HTTPS URL. The local dashboard also shows node health, app resources, Caddy traffic, and CrowdSec activity. Start it with <code>python3 lamo dashboard</code>.</p>
             </div>
 
             <div class="terminal dashboard-preview">
@@ -143,6 +143,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                     <p class="dashboard-preview-label"><strong>Fleet dashboard</strong><span>Sample data</span></p>
                     <div class="terminal-tabs" role="tablist" aria-label="Dashboard preview">
                         <button type="button" role="tab" id="preview-overview" aria-selected="true" aria-controls="preview-fleet-panel">Overview</button>
+                        <button type="button" role="tab" id="preview-enroll" aria-selected="false" aria-controls="preview-enroll-panel" tabindex="-1">Add node</button>
                         <button type="button" role="tab" id="preview-apps" aria-selected="false" aria-controls="preview-apps-panel" tabindex="-1">Applications</button>
                         <button type="button" role="tab" id="preview-deploy" aria-selected="false" aria-controls="preview-deploy-panel" tabindex="-1">Deploy</button>
                         <button type="button" role="tab" id="preview-crowdsec" aria-selected="false" aria-controls="preview-crowdsec-panel" tabindex="-1">CrowdSec</button>
@@ -173,6 +174,19 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                                 </ul>
                             </section>
                         </div>
+                    </div>
+
+                    <div id="preview-enroll-panel" role="tabpanel" aria-labelledby="preview-enroll" tabindex="0" hidden>
+                        <div class="preview-panel-intro">
+                            <h3>Connect a server over SSH</h3><span><code>vps.example.net:2245</code></span>
+                        </div>
+                        <ul class="preview-deploy-steps" aria-label="Sample node enrollment checks">
+                            <li><span>Verify server fingerprint and SSH access</span><strong>Passed</strong></li>
+                            <li><span>Check access to Bover</span><strong>Available</strong></li>
+                            <li><span>Confirm fleet telemetry</span><strong>Connected</strong></li>
+                        </ul>
+                        <div class="preview-foot"><strong>Node added</strong><code>vps-demo</code></div>
+                        <p class="preview-deploy-help">If SSH fails, correct the connection details and retry. Once Bover can report telemetry, select the node when creating an application.</p>
                     </div>
 
                     <div id="preview-apps-panel" role="tabpanel" aria-labelledby="preview-apps" tabindex="0" hidden>

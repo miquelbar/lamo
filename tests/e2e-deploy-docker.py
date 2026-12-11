@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = "vps-demo-" + secrets.token_hex(4)
 BASE_IMAGE = "caddy:2.11.7-alpine"
 NODE_IMAGE = f"{NODE}:fixture"
+DASHBOARD_APP = "demo-dashboard"
+DASHBOARD_DOMAIN = "dashboard-app.example.net"
 
 
 def run(*command, capture=False, check=True, **options):
@@ -59,6 +61,36 @@ def ready(*command, limit=120):
     raise RuntimeError(f"Fixture did not become ready: {command[0]}")
 
 
+def exercise_dashboard(lab, environment, ssh_port, fingerprint):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        panel_port = sock.getsockname()[1]
+    launcher = """
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.argv = ["lamo", *sys.argv[1:]]
+with patch.object(Path, "home", return_value=Path.cwd()):
+    runpy.run_path("lamo", run_name="__main__")
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", launcher, "dashboard", "--port", str(panel_port)],
+        env=environment, cwd=lab, stdout=subprocess.PIPE, text=True,
+    ) as panel:
+        try:
+            url = panel.stdout.readline().strip().removeprefix("Lamo · ")
+            assert "#access=" in url, "Dashboard did not start"
+            run("node", str(ROOT / "tests/fixtures/dashboard-browser.cjs"), input=json.dumps({
+                "url": url, "node": NODE, "port": ssh_port, "fingerprint": fingerprint,
+                "app": DASHBOARD_APP, "domain": DASHBOARD_DOMAIN,
+            }), timeout=180)
+        finally:
+            panel.terminate()
+            panel.wait(timeout=10)
+
+
 def revision(repository, body, healthy=True):
     write_remote(f"{repository}/index.html", body)
     if healthy:
@@ -82,25 +114,30 @@ def body_at(domain):
                        f"https://{domain}/")
 
 
-def prepare_repository(app, builder, domain):
+def prepare_repository(app, builder, domain, *, dashboard=False):
     repository = f"/opt/fixture-{app}"
-    remote("install", "-d", repository, f"/opt/apps/{app}")
+    remote("install", "-d", repository)
     remote("git", "-C", repository, "init", "-qb", "main")
     write_remote(f"{repository}/Dockerfile", f'''FROM {BASE_IMAGE}
 WORKDIR /srv
 COPY . /srv/
+EXPOSE 8080
 ENTRYPOINT ["caddy", "file-server", "--listen", ":8080", "--root", "/srv"]
 ''')
     write_remote(f"{repository}/.dockerignore", ".git\napp.json\n.env\n.bover-*\n.lamo-*\n")
     if builder == "compose":
         write_remote(f"{repository}/docker-compose.yml",
                      f"services:\n  web:\n    build: .\n  helper:\n    image: {BASE_IMAGE}\n")
+    remote("chown", "-R", "bover:bover", repository)
+    if dashboard:
+        return repository
+    remote("install", "-d", "-o", "bover", "-g", "bover", f"/opt/apps/{app}")
     config = {"name": app, "domain": domain, "port": 8080, "healthcheck": "/health",
               "healthcheck_timeout": 5, "repo": repository, "branch": "main", "type": builder}
     if builder == "compose":
         config["service"] = "web"
     write_remote(f"/opt/apps/{app}/app.json", json.dumps(config))
-    remote("chown", "-R", "bover:bover", f"/opt/apps/{app}", repository)
+    remote("chown", "bover:bover", f"/opt/apps/{app}/app.json")
     return repository
 
 
@@ -211,18 +248,20 @@ def main():
             shutil.copy2(ROOT / "lamo", lab / "lamo")
             shutil.copytree(ROOT / "scripts", lab / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copytree(ROOT / "templates", lab / "templates")
+            shutil.copytree(ROOT / "dashboard", lab / "dashboard")
+            (lab / "assets").mkdir()
+            shutil.copy2(ROOT / "assets/lamo-favicon-64x64.png", lab / "assets")
             (lab / "inventory").mkdir()
             (lab / "inventory" / "config.env").write_text("ADMIN_USER=demo-admin\n")
             run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(lab / "identity"))
             write_remote("/home/demo-admin/.ssh/authorized_keys", (lab / "identity.pub").read_text())
             remote("chown", "demo-admin:demo-admin", "/home/demo-admin/.ssh/authorized_keys")
             remote("chmod", "0600", "/home/demo-admin/.ssh/authorized_keys")
-            key = read_remote("cat", "/etc/ssh/ssh_host_ed25519_key.pub")
-            (lab / "known_hosts").write_text(f"[127.0.0.1]:{port} {key}\n")
+            fingerprint = read_remote("ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub").split()[1]
             config = lab / "ssh_config"
             config.write_text(f"""Host 127.0.0.1
     StrictHostKeyChecking yes
-    UserKnownHostsFile {lab / 'known_hosts'}
+    UserKnownHostsFile {lab / '.ssh/known_hosts'}
     GlobalKnownHostsFile /dev/null
     IdentityFile {lab / 'identity'}
     IdentitiesOnly yes
@@ -240,20 +279,17 @@ def main():
             def lamo(*args, **options):
                 return run(sys.executable, str(lab / "lamo"), *args, cwd=lab, env=environment, **options)
 
-            lamo("node", "add", NODE, "127.0.0.1", "--port", str(port), "--user", "demo-admin")
-            lamo("node", "use", NODE)
-            lamo("node", "ping")
             gateway = "/opt/apps/gateway"
             remote("install", "-d", "-o", "bover", "-g", "bover", "/opt/apps/shared")
             remote("install", "-d", "/tmp/bootstrap/templates/gateway", "/tmp/bootstrap/templates/systemd")
-            for file in ("10-setup-gateway-and-cli.sh", "bover-cli.py", "bover_build.py",
+            for file in ("10-setup-gateway-and-cli.sh", "bover-cli.py", "bover_build.py", "bover-helper.sh",
                          "bover_volume.py", "mount-boot-volume.sh"):
                 write_remote(f"/tmp/bootstrap/{file}", (ROOT / "scripts" / file).read_text())
             for file in (ROOT / "templates").glob("*/*"):
                 write_remote(f"/tmp/bootstrap/templates/{file.parent.name}/{file.name}", file.read_text())
             remote("docker", "tag", BASE_IMAGE, "caddy:2-alpine")
             remote("bash", "/tmp/bootstrap/10-setup-gateway-and-cli.sh", "demo-admin", capture=True)
-            lamo("node", "update")
+            remote("install", "-m", "0755", "/tmp/bootstrap/bover-helper.sh", "/usr/local/bin/bover-helper")
             remote("sudo", "-u", "bover", "/usr/local/bin/bover", "--help", capture=True)
             template = ROOT / "templates/gateway"
             caddyfile = re.sub(r"\(tls-security\) \{.*?\n\}", "(tls-security) {\n\ttls internal\n}",
@@ -261,6 +297,17 @@ def main():
             caddyfile = caddyfile.replace("{\n", "{\n\tskip_install_trust\n", 1)
             write_remote(f"{gateway}/Caddyfile", caddyfile)
             remote("systemctl", "stop", "bover-autodeploy.timer")
+            repository = prepare_repository(DASHBOARD_APP, "dockerfile", DASHBOARD_DOMAIN, dashboard=True)
+            commit = revision(repository, "dashboard fixture")
+            remote("git", "config", "--system", f"url.file://{repository}.insteadOf",
+                   f"git@github.com-{DASHBOARD_APP}:example/{DASHBOARD_APP}.git")
+            exercise_dashboard(lab, environment, port, fingerprint)
+            remote("sh", "-ec", "docker exec caddy-gateway cat /data/caddy/pki/authorities/local/root.crt >/opt/fixture-root.crt")
+            assert state(DASHBOARD_APP)["commit"] == commit
+            assert body_at(DASHBOARD_DOMAIN) == "dashboard fixture"
+            print("The application installed from the dashboard served the expected revision over verified HTTPS", flush=True)
+            lamo("node", "ping")
+            lamo("node", "update")
             exercise(lamo, "dockerfile")
             exercise(lamo, "compose")
             docker("restart", NODE)

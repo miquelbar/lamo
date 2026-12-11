@@ -22,6 +22,7 @@ ASSETS = {
     "/": (ROOT / "dashboard/index.html", "text/html; charset=utf-8"),
     "/app.js": (ROOT / "dashboard/app.js", "text/javascript; charset=utf-8"),
     "/operations.js": (ROOT / "dashboard/operations.js", "text/javascript; charset=utf-8"),
+    "/nodes.js": (ROOT / "dashboard/nodes.js", "text/javascript; charset=utf-8"),
     "/styles.css": (ROOT / "dashboard/styles.css", "text/css; charset=utf-8"),
     "/icon.png": (ROOT / "assets/lamo-favicon-64x64.png", "image/png"),
 }
@@ -215,9 +216,9 @@ class Collector:
         self.lock = threading.Lock()
         self.busy = False
 
-    def request_refresh(self, *, first_only=False):
+    def request_refresh(self, *, first_only=False, queue=False):
         with self.lock:
-            if not self.busy and (not first_only or self.snapshot["revision"] == 0):
+            if (queue or not self.busy) and (not first_only or self.snapshot["revision"] == 0):
                 self.wake.set()
 
     def run(self):
@@ -393,7 +394,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 and self.headers.get_all("Content-Length", []) in ([], ["0"])):
             self.server.collector.request_refresh()
             self.respond(202, "application/json", b"{}")
-        elif self.path == "/api/operations":
+        elif self.path in {"/api/operations", "/api/nodes"}:
             sizes = self.headers.get_all("Content-Length", [])
             if (self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Type") != ["application/json"]
                     or len(sizes) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", sizes[0]) or int(sizes[0]) > 4096):
@@ -408,7 +409,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             finally:
                 deadline.cancel()
-            self.operation_response(202, self.server.operations.start, data)
+            if self.path == "/api/nodes":
+                self.operation_response(200, self.server.enroll, data)
+            else:
+                self.operation_response(202, self.server.operations.start, data)
         else:
             self.send_error(404)
 
@@ -421,12 +425,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    def __init__(self, address, collector, token):
+    def __init__(self, address, collector, token, enrollment=None):
         self.collector = collector
         self.operations = dashboard_operations.Operations(collector)
+        self.enrollment = enrollment
         self.authorization = f"Bearer {token}".encode("ascii")
         self.connections = threading.BoundedSemaphore(32)
         super().__init__(address, DashboardHandler)
+
+    def enroll(self, data):
+        if self.collector.demo or self.enrollment is None:
+            raise dashboard_operations.OperationError("El alta de nodos está desactivada.", 403)
+        result = self.enrollment.perform(data)
+        if result["status"] == "registered":
+            self.collector.request_refresh(queue=True)
+        return result
 
     def process_request(self, request, client_address):
         if not self.connections.acquire(blocking=False):
@@ -445,7 +458,7 @@ class DashboardServer(ThreadingHTTPServer):
             self.connections.release()
 
 
-def serve(port, demo, inventory, identity_options, demo_size=None):
+def serve(port, demo, inventory, identity_options, demo_size=None, *, enrollment=None):
     if not 1 <= port <= 65535:
         raise SystemExit("El puerto debe estar entre 1 y 65535.")
     if demo_size is not None and not 1 <= demo_size <= 200:
@@ -453,7 +466,7 @@ def serve(port, demo, inventory, identity_options, demo_size=None):
     collector = Collector(demo, inventory, identity_options, demo_size)
     token = secrets.token_urlsafe(32)
     try:
-        server = DashboardServer(("127.0.0.1", port), collector, token)
+        server = DashboardServer(("127.0.0.1", port), collector, token, enrollment)
     except OSError as exc:
         raise SystemExit(f"No se pudo iniciar el panel en el puerto {port}: {exc.strerror}") from exc
     with server:

@@ -8,6 +8,7 @@
   <link rel="icon" href="/icon.png">
   <link rel="stylesheet" href="/styles.css">
   <script src="/operations.js" defer></script>
+  <script src="/nodes.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -84,7 +85,39 @@
     </div>
 
     <section class="panel list-panel" id="nodes" aria-labelledby="nodes-title">
-      <header class="panel-head"><div><h2 id="nodes-title">Nodos</h2><p>Conectividad, recursos del host y estado de Caddy</p></div><input type="search" id="node-search" aria-label="Buscar nodos" placeholder="Buscar nodo"></header>
+      <header class="panel-head list-head">
+        <div><h2 id="nodes-title">Nodos</h2><p>Conectividad, recursos del host y estado de Caddy</p></div>
+        <div class="filters">
+          <input type="search" id="node-search" aria-label="Buscar nodos" placeholder="Buscar nodo">
+          <button type="button" class="primary-action" id="new-node" aria-expanded="false" aria-controls="node-setup" hidden>Nuevo nodo</button>
+        </div>
+      </header>
+      <form class="operation-card" id="node-setup" autocomplete="off" aria-labelledby="node-setup-title" hidden>
+        <div class="operation-heading"><h3 id="node-setup-title">Conectar servidor por SSH</h3><button type="button" id="close-node-setup">Cerrar</button></div>
+        <div class="setup-fields">
+          <label>Nombre del nodo <input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,31}" maxlength="32" placeholder="vps-demo" spellcheck="false"></label>
+          <label>IP o dominio <input name="host" required maxlength="253" placeholder="vps.example.com" spellcheck="false"></label>
+          <label>Usuario SSH <input name="user" required maxlength="32" value="admin" spellcheck="false"></label>
+          <label>Puerto SSH <input name="port" type="number" min="1" max="65535" required value="2245"></label>
+          <label>Contenedores <select name="runtime"><option value="docker">Docker</option><option value="podman">Podman</option></select></label>
+        </div>
+        <div id="node-trust" class="setup-result" hidden>
+          <p>Busca la huella SHA256 de la clave SSH del servidor en la consola de tu proveedor y pégala aquí.</p>
+          <div class="setup-fields"><label>Huella del servidor <input name="fingerprint" maxlength="50" placeholder="SHA256:…" spellcheck="false" disabled></label></div>
+        </div>
+        <ul class="operation-steps node-steps" aria-label="Progreso del alta">
+          <li><span>Identidad y acceso SSH</span><span id="node-ssh-state">Pendiente</span></li>
+          <li><span>Acceso a Bover</span><span id="node-bover-state">Pendiente</span></li>
+          <li><span>Inventario de Lamo</span><span id="node-registry-state">Pendiente</span></li>
+        </ul>
+        <p id="node-setup-status" class="operation-state" role="status">Usaremos la configuración SSH de este equipo.</p>
+        <div class="operation-actions">
+          <button type="submit" id="check-node">Comprobar conexión</button>
+          <button type="button" class="primary-action" id="register-node" hidden>Añadir a la flota</button>
+          <button type="button" id="view-new-node" hidden>Ver en la flota</button>
+          <button type="button" id="refresh-new-node" hidden>Volver a comprobar estado</button>
+        </div>
+      </form>
       <div class="table-wrap">
         <table class="node-table">
           <thead><tr><th scope="col">Nodo</th><th scope="col">Conexión</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disco raíz</th><th scope="col">Apps</th><th scope="col">Caddy</th><th scope="col">Uptime</th></tr></thead>

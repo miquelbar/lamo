@@ -83,6 +83,25 @@ SWAP_SIZE_GB="2"
     def tearDown(self):
         self.test_dir.cleanup()
 
+    def test_dashboard_enrollment_preserves_inventory_on_conflict(self):
+        primary = lamo_mod.node_record("vps-demo", "vps.example.net", 2245, "admin", "root", 22, "docker", "")
+        duplicate = {**primary, "name": "another-node"}
+        with patch.object(lamo_mod, "NODES_CONFIG_PATH", self.nodes_file):
+            lamo_mod.store_node({}, primary)
+            before_save = MagicMock()
+            with self.assertRaisesRegex(ValueError, "servidor y puerto"):
+                lamo_mod.store_node({}, duplicate, before_save=before_save)
+            before_save.assert_not_called()
+            self.assertEqual(lamo_mod.get_nodes_registry({}), {"default": "vps-demo", "nodes": {"vps-demo": primary}})
+
+    def test_dashboard_enrollment_does_not_replace_a_damaged_inventory(self):
+        self.nodes_file.write_text("invalid json")
+        record = lamo_mod.node_record("vps-demo", "vps.example.net", 2245, "admin", "root", 22, "docker", "")
+        with patch.object(lamo_mod, "NODES_CONFIG_PATH", self.nodes_file):
+            with self.assertRaisesRegex(ValueError, "No se pudo leer el inventario"):
+                lamo_mod.store_node({}, record)
+        self.assertEqual(self.nodes_file.read_text(), "invalid json")
+
     def test_load_base_config(self):
         with patch.object(lamo_mod, "CONFIG_PATH", self.config_file):
             cfg = lamo_mod.load_base_config()

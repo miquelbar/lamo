@@ -605,6 +605,7 @@ function render() {
   options(byId("chart-app"), "Todas las apps", apps.map(app => [keyOf(app), `${app.name} · ${app.node}`]));
   activeChartApp = byId("chart-app").value;
   syncOperationNodes();
+  syncNodeEnrollment();
   fillNodes();
   fillApps();
   fillInfra();
@@ -822,7 +823,7 @@ render();
 fetchFleet();
 setSchedule();
 setInterval(() => {
-  if (fleet.refreshing && !document.hidden) fetchFleet();
+  if ((fleet.refreshing || awaitingNewNode()) && !document.hidden) fetchFleet();
 }, 1250);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) fetchFleet();

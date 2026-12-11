@@ -5,11 +5,13 @@ import json
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts import dashboard, dashboard_operations, dashboard_security, dashboard_snapshot
+from scripts import dashboard, dashboard_nodes, dashboard_operations, dashboard_security, dashboard_snapshot
 
 
 class DashboardHTTPTests(unittest.TestCase):
@@ -69,6 +71,81 @@ class DashboardHTTPTests(unittest.TestCase):
         self.collector.demo = True
         self.assertEqual(self.request("POST", path, {**self.auth, **origin}, body)[0], 403)
         self.collector.inventory.assert_not_called()
+
+    def test_node_enrollment_requires_same_origin_authorization_and_live_mode(self):
+        body = '{"action":"add"}'
+        path = "/api/nodes"
+        origin = {"Origin": self.origin, "Content-Type": "application/json"}
+        self.server.enrollment = Mock()
+        self.assertEqual(self.request("POST", path, origin, body)[0], 401)
+        self.assertEqual(self.request("POST", path, self.auth, body)[0], 403)
+        self.collector.demo = True
+        self.assertEqual(self.request("POST", path, {**self.auth, **origin}, body)[0], 403)
+        self.server.enrollment.perform.assert_not_called()
+        self.collector.demo = False
+        self.server.enrollment.perform.return_value = {"status": "registered"}
+        self.assertEqual(self.request("POST", path, {**self.auth, **origin}, body)[0], 200)
+        self.server.enrollment.perform.assert_called_once_with({"action": "add"})
+        self.collector.request_refresh.assert_called_once_with(queue=True)
+
+
+class EnrollmentTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.known_hosts = Path(folder.name) / "known_hosts"
+        self.register = Mock(side_effect=lambda *args, before_save: before_save() if before_save else None)
+        self.enrollment = dashboard_nodes.Enrollment(lambda _: [], self.register, lambda *_: [], self.known_hosts)
+        self.request = {"action": "check", "name": "vps-demo", "host": "vps.example.net", "user": "admin", "port": 2245}
+        self.unknown = subprocess.CompletedProcess([], 255, "", "No ED25519 host key is known for [vps.example.net]:2245")
+        self.connected = subprocess.CompletedProcess([], 0, "LAMO_NODE_SSH\n", "")
+        self.key = "dGVzdC1rZXk="
+        self.fingerprint = self.enrollment.fingerprint(self.key)
+        self.scan = subprocess.CompletedProcess([], 0, f"vps.example.net ssh-ed25519 {self.key}\n", "")
+
+    def test_unknown_key_requires_fingerprint_before_any_write(self):
+        with patch.object(dashboard_security, "run_ssh", return_value=self.unknown):
+            self.assertEqual(self.enrollment.perform(self.request)["status"], "fingerprint_required")
+        with patch.object(dashboard_security, "run_ssh", side_effect=[self.unknown, self.scan]):
+            with self.assertRaisesRegex(dashboard_operations.OperationError, "no coincide"):
+                self.enrollment.perform(dict(self.request, action="add", fingerprint="SHA256:" + "a" * 43))
+        self.register.assert_not_called()
+        self.assertFalse(self.known_hosts.exists())
+
+    def test_check_pins_nothing_and_add_reverifies_before_saving(self):
+        with patch.object(dashboard_security, "run_ssh", side_effect=[self.unknown, self.scan, self.connected]):
+            result = self.enrollment.perform(dict(self.request, fingerprint=self.fingerprint))
+        self.assertEqual(result, {"status": "verified", "bover": False})
+        self.register.assert_not_called()
+        self.assertFalse(self.known_hosts.exists())
+        with patch.object(dashboard_security, "run_ssh", side_effect=[self.unknown, self.scan, self.connected]):
+            result = self.enrollment.perform(dict(self.request, action="add", fingerprint=self.fingerprint))
+        self.assertEqual(result, {"status": "registered", "name": "vps-demo", "bover": False})
+        self.assertIn(f"[vps.example.net]:2245 ssh-ed25519 {self.key}", self.known_hosts.read_text())
+        self.register.assert_called_once()
+
+    def test_changed_key_cannot_be_overwritten(self):
+        changed = subprocess.CompletedProcess([], 255, "", "REMOTE HOST IDENTIFICATION HAS CHANGED")
+        with patch.object(dashboard_security, "run_ssh", return_value=changed) as run:
+            with self.assertRaisesRegex(dashboard_operations.OperationError, "clave del servidor cambió"):
+                self.enrollment.perform(dict(self.request, action="add", fingerprint=self.fingerprint))
+        self.register.assert_not_called()
+        run.assert_called_once()
+
+    def test_inventory_conflict_does_not_pin_a_new_key(self):
+        self.register.side_effect = ValueError("Ya existe un nodo con ese nombre.")
+        with patch.object(dashboard_security, "run_ssh", side_effect=[self.unknown, self.scan, self.connected]):
+            with self.assertRaisesRegex(dashboard_operations.OperationError, "Ya existe"):
+                self.enrollment.perform(dict(self.request, action="add", fingerprint=self.fingerprint))
+        self.assertFalse(self.known_hosts.exists())
+
+    def test_invalid_connection_fields_never_reach_ssh(self):
+        with patch.object(dashboard_security, "run_ssh") as run:
+            for fields in ({"host": "-F"}, {"host": "https://vps.example.net"}, {"user": "a@b"},
+                           {"port": True}, {"name": "../demo"}, {"runtime": "shell"}):
+                with self.subTest(fields=fields), self.assertRaises(dashboard_operations.OperationError):
+                    self.enrollment.perform({**self.request, **fields})
+            run.assert_not_called()
 
 
 class DashboardOperationTests(unittest.TestCase):

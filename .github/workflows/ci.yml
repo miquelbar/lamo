@@ -41,7 +41,7 @@ jobs:
         run: sudo bash tests/e2e-firewall-docker.sh
 
   deployment-integration:
-    name: Deployment and systemd recovery
+    name: Browser enrollment, deployment and systemd recovery
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -52,6 +52,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chromium for the dashboard test
+        run: |
+          npm install --no-save --package-lock=false playwright@1.65.1
+          npx playwright install --with-deps chromium
 
       - name: Verify deployment and recovery on a disposable node
         run: python3 tests/e2e-deploy-docker.py

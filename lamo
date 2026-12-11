@@ -14,6 +14,7 @@ import time
 import shlex
 import secrets
 import argparse
+import fcntl
 import getpass
 import subprocess
 import shutil
@@ -218,17 +219,21 @@ def load_base_config(allow_empty=False):
     return cfg
 
 
-def get_nodes_registry(base_cfg, *, persist=True):
+def get_nodes_registry(base_cfg, *, persist=True, strict=False):
     """Load or initialize multi-server cattle registry (nodes.json)."""
     nodes_file = get_active_nodes_path()
     if nodes_file.exists():
         try:
             with open(nodes_file, "r") as f:
                 data = json.load(f)
-                if "nodes" in data and data["nodes"]:
-                    return data
-        except Exception:
-            pass
+                if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
+                    if data["nodes"] or not base_cfg.get("SERVER_IP"):
+                        return data
+                elif strict:
+                    raise ValueError("El inventario tiene un formato inválido. Corrige nodes.json y vuelve a intentarlo.")
+        except (OSError, ValueError):
+            if strict:
+                raise ValueError("No se pudo leer el inventario. Revisa nodes.json y vuelve a intentarlo.") from None
 
     if not base_cfg.get("SERVER_IP"):
         return {"default": None, "nodes": {}}
@@ -252,18 +257,55 @@ def get_nodes_registry(base_cfg, *, persist=True):
         }
     }
     if persist:
-        nodes_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(nodes_file, "w") as f:
-            json.dump(data, f, indent=2)
+        save_nodes_registry(data)
     return data
 
 
-def save_nodes_registry(data):
+def save_nodes_registry(data, nodes_file=None):
     """Save multi-server registry."""
+    nodes_file = nodes_file or get_active_nodes_path()
+    nodes_file.parent.mkdir(parents=True, exist_ok=True)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=nodes_file.parent, delete=False)
+    temp_path = Path(out.name)
+    try:
+        with out:
+            json.dump(data, out, indent=2)
+        os.replace(temp_path, nodes_file)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def node_record(name, host, port, user, bootstrap_user, bootstrap_port, runtime, notes):
+    return {
+        "name": name, "host": host, "port": int(port), "user": user,
+        "bootstrap_user": bootstrap_user, "bootstrap_port": int(bootstrap_port),
+        "hostname": name, "container_runtime": runtime, "notes": notes,
+    }
+
+
+def store_node(base_cfg, record, *, replace=False, before_save=None):
     nodes_file = get_active_nodes_path()
     nodes_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(nodes_file, "w") as f:
-        json.dump(data, f, indent=2)
+    with nodes_file.with_name("." + nodes_file.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = get_nodes_registry(base_cfg, persist=False, strict=True)
+        nodes = registry["nodes"]
+        name = record["name"]
+        if not replace:
+            if name in nodes:
+                raise ValueError("Ya existe un nodo con ese nombre. Elige otro nombre.")
+            if any(
+                str(node.get("host", "")).lower().rstrip(".") == record["host"]
+                and str(node.get("port", 2245)) == str(record["port"])
+                for node in nodes.values() if isinstance(node, dict)
+            ):
+                raise ValueError("Ese servidor y puerto ya están registrados en la flota.")
+            if not nodes:
+                registry["default"] = name
+        if before_save:
+            before_save()
+        nodes[name] = record
+        save_nodes_registry(registry, nodes_file)
 
 
 def validate_ssh_port(port) -> int:
@@ -1967,28 +2009,21 @@ def cmd_node_action(base_cfg, args):
         if runtime not in ("docker", "podman"):
             runtime = "docker"
 
-        reg["nodes"][name] = {
-            "name": name,
-            "host": host,
-            "port": int(port),
-            "user": user,
-            "bootstrap_user": bootstrap_user,
-            "bootstrap_port": int(bootstrap_port),
-            "hostname": name,
-            "container_runtime": runtime,
-            "notes": notes,
-        }
+        record = node_record(name, host, port, user, bootstrap_user, bootstrap_port, runtime, notes)
 
         if getattr(args, "audit_retention_days", None) is not None:
-            reg["nodes"][name]["audit_retention_days"] = int(args.audit_retention_days)
+            record["audit_retention_days"] = int(args.audit_retention_days)
         if getattr(args, "journald_max_use_mb", None) is not None:
-            reg["nodes"][name]["journald_max_use_mb"] = int(args.journald_max_use_mb)
+            record["journald_max_use_mb"] = int(args.journald_max_use_mb)
         if getattr(args, "docker_log_max_size", None) is not None:
-            reg["nodes"][name]["docker_log_max_size"] = str(args.docker_log_max_size)
+            record["docker_log_max_size"] = str(args.docker_log_max_size)
         if getattr(args, "docker_log_max_files", None) is not None:
-            reg["nodes"][name]["docker_log_max_files"] = str(args.docker_log_max_files)
+            record["docker_log_max_files"] = str(args.docker_log_max_files)
 
-        save_nodes_registry(reg)
+        try:
+            store_node(base_cfg, record, replace=True)
+        except ValueError as exc:
+            sys.exit(str(exc))
         print(f"{GREEN}✓ Node '{name}' ({host}:{port}) added to registry.{RESET}")
         print(f"  Bootstrap: {bootstrap_user}@{host}:{bootstrap_port}")
         print(f"  Hardened:  {user}@{host}:{port}")
@@ -2550,6 +2585,7 @@ Examples:
     sub = args.subcommand
     if sub == "dashboard":
         from scripts.dashboard import serve
+        from scripts.dashboard_nodes import Enrollment
 
         demo = args.demo or args.demo_nodes is not None
 
@@ -2561,7 +2597,16 @@ Examples:
                 for name in registry["nodes"]
             }
 
-        serve(args.port, demo, inventory, get_ssh_identity_opts, args.demo_nodes)
+        def enroll(name, host, port, user, runtime, *, before_save):
+            base_cfg = load_base_config(allow_empty=True)
+            record = node_record(name, host, port, user, "root", 22, runtime, "Cattle Node")
+            store_node(base_cfg, record, before_save=before_save)
+
+        def enrollment_identity(config):
+            return get_ssh_identity_opts({**load_base_config(allow_empty=True), **config})
+
+        enrollment = Enrollment(enrollment_identity, enroll, _lookup_known_host_keys)
+        serve(args.port, demo, inventory, get_ssh_identity_opts, args.demo_nodes, enrollment=enrollment)
         return
 
     allow_empty_cfg = (

@@ -911,7 +911,15 @@ The platform includes comprehensive automated unit tests covering all core compo
 make test
 ```
 
-Run `python3 tests/e2e-deploy-docker.py` for the deployment integration test. It starts a disposable Ubuntu node with systemd, its own Docker daemon, and a loopback SSH port. It provisions the gateway, migrates existing Caddy access logs via `lamo node update`, and verifies Dockerfile and Compose deployments, failed health checks, recovery of an interrupted switch by the systemd app unit, rollback, and HTTPS after a node restart. CI runs the same test. Local runs require Docker, permission to run a privileged test container, and OpenSSH.
+The deployment integration test starts a disposable Ubuntu node with systemd, its own Docker daemon, and a loopback SSH port. Chromium registers the node in the dashboard, rejects and retries an incorrect SSH fingerprint, and deploys a sample app from a fixture Git repository. The test verifies the active revision and the response from Caddy over HTTPS using the fixture CA. It also checks Caddy log migration, Dockerfile and Compose deployments, failed health checks, systemd recovery, rollback, and HTTPS after a restart.
+
+CI runs the same test. Local runs require Docker with permission to run a privileged test container, OpenSSH, Node.js, and Playwright's Chromium.
+
+```bash
+npm install --no-save --package-lock=false playwright@1.65.1
+npx playwright install chromium
+python3 tests/e2e-deploy-docker.py
+```
 
 ### Test Coverage
 * `tests/test_lamo.py`: Tests base configuration loading, cattle nodes registry initialization, active node resolution (default and explicit `-n`), node actions (`add`, `use`, `remove`), per-node SSH multiplexing socket paths, CLI argument parsing, and namespace normalization.
@@ -986,9 +994,17 @@ Run this from the checkout on your Mac with Python 3 and your existing SSH setup
 python3 lamo dashboard
 ```
 
-Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port, `--demo` for synthetic telemetry with app operations disabled, or `--demo-nodes 100` to explore a larger fleet. Collection runs in parallel, with at most 16 concurrent SSH sessions.
+Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port, `--demo` for synthetic telemetry, or `--demo-nodes 100` to explore a larger fleet. Demo mode disables app operations and node enrollment. Collection runs in parallel, with at most 16 concurrent SSH sessions.
 
 The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a verified SSH host key and permission to run Bover as the `bover` user through noninteractive sudo. Update existing nodes with `./lamo -n <node> node update` before using application operations. The update also repairs permissions on existing Caddy access logs while the gateway keeps running.
+
+### Add a node from the dashboard
+
+1. In **Nodos**, choose **Nuevo nodo**. Enter an inventory name such as `vps-demo`, an IP address or hostname, the SSH user and port, and your container runtime. Select **Comprobar conexión**. Lamo uses your workstation's SSH configuration and keys.
+2. For a first connection, copy the server key's SHA256 fingerprint from a trusted source such as the provider's console. Paste it into the assistant and check the connection again.
+3. Select **Añadir a la flota**. The assistant confirms SSH again, saves the node in the local inventory, and refreshes the fleet. If Bover or its sudo permissions need attention, you can still register the node and check its status again after fixing them.
+
+Use the [node provisioning commands](#provision-your-first-node) to install and configure Bover on a new server. Once the fleet can read the node's telemetry, it can be selected in the app assistant.
 
 ### Deploy from the dashboard
 

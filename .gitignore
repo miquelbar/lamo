@@ -3,6 +3,7 @@ inventory/
 .lamo/
 config.env
 nodes.json
+.nodes.json.lock
 *.env
 *.env.local
 !*.env.example
@@ -16,5 +17,6 @@ id_ed25519*
 # OS and temporary files
 .DS_Store
 __pycache__/
+node_modules/
 *.pyc
 /tmp/

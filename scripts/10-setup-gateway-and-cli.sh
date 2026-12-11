@@ -12,8 +12,9 @@ GATEWAY_DIR="${APPS_DIR}/gateway"
 echo "==> [10] Installing and precompiling 'bover' CLI into /usr/local/lib/bover and /usr/local/bin/bover..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p /usr/local/lib/bover
-cp "${SCRIPT_DIR}/bover-cli.py" /usr/local/lib/bover/bover_cli.py
+install -m 0644 "${SCRIPT_DIR}/bover_build.py" /usr/local/lib/bover/bover_build.py
 install -m 0644 "${SCRIPT_DIR}/bover_volume.py" /usr/local/lib/bover/bover_volume.py
+cp "${SCRIPT_DIR}/bover-cli.py" /usr/local/lib/bover/bover_cli.py
 install -D -m 0755 "${SCRIPT_DIR}/mount-boot-volume.sh" /usr/local/libexec/bover-mount-boot-volume
 unit_dir="${SCRIPT_DIR}/templates/systemd"
 if [[ ! -d "$unit_dir" ]]; then unit_dir="${SCRIPT_DIR}/../templates/systemd"; fi
@@ -40,12 +41,14 @@ elif [[ -d "${SCRIPT_DIR}/../templates/gateway" ]]; then
     cp -r "${SCRIPT_DIR}/../templates/gateway/"* "${GATEWAY_DIR}/"
 fi
 
+chown "${BOVER_USER}:${BOVER_USER}" "${GATEWAY_DIR}"
+chown -R "${BOVER_USER}:${BOVER_USER}" "${GATEWAY_DIR}/conf.d"
+/usr/local/bin/bover gateway-log-permissions
+
 # Initialize gateway using the new CLI
 echo "==> [10] Initializing gateway network, Caddy container and metrics timer via 'bover'..."
 /usr/local/bin/bover init
-
-# Ensure correct ownership of gateway directory
-chown -R "${BOVER_USER}:${BOVER_USER}" "${GATEWAY_DIR}"
+chown "${BOVER_USER}:${BOVER_USER}" "${GATEWAY_DIR}/docker-compose.yml" "${GATEWAY_DIR}/Caddyfile"
 
 echo "==> [10] 'bover' CLI, Gateway ALB and Metrics Sampler installed successfully."
 /usr/local/bin/bover --help

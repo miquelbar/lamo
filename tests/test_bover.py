@@ -68,7 +68,113 @@ class TestPortableManagedSecrets(unittest.TestCase):
             materialize.assert_not_called()
 
 
-class TestDeploymentRollback(unittest.TestCase):
+class TestDeploymentLifecycle(unittest.TestCase):
+    def test_interruption_after_reload_restores_previous_route_when_candidate_is_unhealthy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            name = "demo-app"
+            routes = apps / "routes"
+            routes.mkdir()
+            route = routes / f"{name}.caddy"
+            original_route = b"previous active route\n"
+            route.write_bytes(original_route)
+            applied_routes = []
+
+            with (patch.object(bover_mod, "APPS_DIR", apps),
+                  patch.object(bover_mod, "CONF_DIR", routes),
+                  patch.object(bover_mod, "DB_PATH", apps / "test.db"),
+                  patch.object(bover_mod, "DRAIN_SECONDS", 0),
+                  patch.object(bover_mod, "get_or_create_app_user", return_value=("app_demo", 2001)),
+                  patch.object(bover_mod, "run_healthcheck", side_effect=[True, False, True]),
+                  patch.object(bover_mod, "reload_caddy", side_effect=lambda **_: applied_routes.append(route.read_bytes())),
+                  patch.object(bover_mod, "run_cmd", return_value=""),
+                  patch.object(bover_mod, "enable_app_systemd"),
+                  patch.object(bover_mod, "notify_deploy_failed"),
+                  patch.object(bover_mod, "notify_deploy_success"),
+                  patch.object(bover_mod, "reconcile_app_permissions"),
+                  patch.object(bover_mod, "refresh_docker_cache"),
+                  redirect_stdout(io.StringIO())):
+                bover_mod.save_app_config(name, {"domain": "demo.example.net", "port": 8080})
+                bover_mod.save_app_state(name, {"active_slot": "blue", "commit": "1111111"})
+                deploy_id = bover_mod.record_deployment_start(
+                    name, "2222222", "", "green", "autodeploy", "demo.example.net",
+                )
+                bover_mod.save_deploy_journal(name, {
+                    "phase": "switch_traffic", "current_slot": "blue", "target_slot": "green",
+                    "triggered_by": "autodeploy", "commit": "2222222", "deploy_id": deploy_id,
+                })
+                with patch.object(bover_mod, "save_app_state", side_effect=SystemExit(143)):
+                    with self.assertRaises(SystemExit):
+                        bover_mod.deploy_app(name, resume=True)
+                journal = bover_mod.load_deploy_journal(name)
+                self.assertEqual(journal["phase"], "switch_traffic")
+                self.assertEqual(bover_mod.load_app_state(name)["active_slot"], "blue")
+                self.assertIn(b"demo-app-green:8080", applied_routes[-1])
+
+                self.assertFalse(bover_mod.deploy_app(name, resume=True))
+                self.assertEqual(applied_routes[-1], original_route)
+                self.assertEqual(bover_mod.load_app_state(name)["active_slot"], "blue")
+                self.assertEqual(bover_mod.load_deploy_journal(name)["deploy_id"], deploy_id)
+
+                self.assertTrue(bover_mod.deploy_app(name, resume=True))
+                self.assertEqual(bover_mod.load_app_state(name)["active_slot"], "green")
+                self.assertIn(b"demo-app-green:8080", applied_routes[-1])
+                self.assertEqual(list(routes.iterdir()), [route])
+                with bover_mod.get_db() as conn:
+                    self.assertEqual(conn.execute("SELECT id, status FROM deployments").fetchall(),
+                                     [(deploy_id, "SUCCESS")])
+
+    def test_interrupted_build_resumes_same_attempt_before_checking_health(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apps = Path(temp)
+            name = "demo-app"
+            interrupted = True
+            builds = 0
+
+            def run(command, **_kwargs):
+                nonlocal builds
+                if isinstance(command, list) and command[6:8] == ["docker", "build"]:
+                    builds += 1
+                    if interrupted:
+                        raise subprocess.CalledProcessError(143, command)
+                return ""
+
+            with (patch.object(bover_mod, "APPS_DIR", apps),
+                  patch.object(bover_mod, "CONF_DIR", apps / "routes"),
+                  patch.object(bover_mod, "DB_PATH", apps / "test.db"),
+                  patch.object(bover_mod, "get_or_create_app_user", return_value=("app_demo", 2001)),
+                  patch.object(bover_mod, "run_healthcheck", return_value=True) as health,
+                  patch.object(bover_mod, "reload_caddy") as reload,
+                  patch.object(bover_mod, "enable_app_systemd"),
+                  patch.object(bover_mod, "notify_deploy_success"),
+                  patch.object(bover_mod, "reconcile_app_permissions"),
+                  patch.object(bover_mod, "refresh_docker_cache"),
+                  patch.object(bover_mod, "run_cmd", side_effect=run)):
+                bover_mod.save_app_config(name, {"domain": "demo.example.net", "port": 8080})
+                (apps / name / "Dockerfile").write_text("FROM alpine\n")
+
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as failure:
+                        bover_mod.deploy_app(name, no_pull=True)
+                    self.assertEqual(failure.exception.code, 143)
+                    journal = bover_mod.load_deploy_journal(name)
+                    self.assertEqual(journal["phase"], "build")
+                    health.assert_not_called()
+                    reload.assert_not_called()
+
+                    interrupted = False
+                    self.assertTrue(bover_mod.deploy_app(name, resume=True))
+
+                self.assertEqual(builds, 2)
+                health.assert_called_once()
+                reload.assert_called_once()
+                self.assertIsNone(bover_mod.load_deploy_journal(name))
+                with bover_mod.get_db() as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT id, status FROM deployments").fetchall(),
+                        [(journal["deploy_id"], "SUCCESS")],
+                    )
+
     def test_rollback_starts_the_retained_revision_and_keeps_it_active(self):
         with tempfile.TemporaryDirectory() as temp:
             apps = Path(temp)

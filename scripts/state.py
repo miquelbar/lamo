@@ -163,7 +163,7 @@ ALL_STEPS = [
         "id": "step-gateway",
         "name": "Caddy Gateway ALB, Bover CLI & Timers",
         "script": "10-setup-gateway-and-cli.sh",
-        "extra_files": ["scripts/bover-cli.py", "scripts/bover_volume.py", "scripts/mount-boot-volume.sh",
+        "extra_files": ["scripts/bover-cli.py", "scripts/bover_build.py", "scripts/bover_volume.py", "scripts/mount-boot-volume.sh",
                         "templates/gateway", "templates/systemd"],
         "args": ["ADMIN_USER"],
         "bootstrap": False,

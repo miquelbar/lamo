@@ -911,6 +911,8 @@ The platform includes comprehensive automated unit tests covering all core compo
 make test
 ```
 
+Run `python3 tests/e2e-deploy-docker.py` for the deployment integration test. It starts a disposable Ubuntu node with systemd, its own Docker daemon, and a loopback SSH port. It provisions the gateway, migrates existing Caddy access logs via `lamo node update`, and verifies Dockerfile and Compose deployments, failed health checks, recovery of an interrupted switch by the systemd app unit, rollback, and HTTPS after a node restart. CI runs the same test. Local runs require Docker, permission to run a privileged test container, and OpenSSH.
+
 ### Test Coverage
 * `tests/test_lamo.py`: Tests base configuration loading, cattle nodes registry initialization, active node resolution (default and explicit `-n`), node actions (`add`, `use`, `remove`), per-node SSH multiplexing socket paths, CLI argument parsing, and namespace normalization.
 * `tests/test_bover.py`: Tests Caddyfile route generation (TLS 1.2/1.3 enforcement, security headers, Server fingerprint header removal), byte parsing and human-readable formatting, declarative `app.json` validation, state persistence, and SQLite database schema initialization.
@@ -986,7 +988,7 @@ python3 lamo dashboard
 
 Open the loopback link printed by Lamo. It contains a fresh access token for this run. The browser removes the token from the URL after loading and keeps it in the tab so reloads work. The first snapshot is collected after the authorized tab connects. The browser refreshes it every minute by default. Choose 2 minutes, 5 minutes, or pause in the toolbar. **Actualizar** requests a snapshot immediately. Use `--port 8766` for another local port, `--demo` for synthetic telemetry with app operations disabled, or `--demo-nodes 100` to explore a larger fleet. Collection runs in parallel, with at most 16 concurrent SSH sessions.
 
-The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a verified SSH host key and permission to run Bover as the `bover` user through noninteractive sudo. Update existing nodes with `./lamo -n <node> node update` before using application operations.
+The dashboard uses the Lamo inventory and each node's SSH identity. It connects in batch mode and requires a verified SSH host key and permission to run Bover as the `bover` user through noninteractive sudo. Update existing nodes with `./lamo -n <node> node update` before using application operations. The update also repairs permissions on existing Caddy access logs while the gateway keeps running.
 
 ### Deploy from the dashboard
 

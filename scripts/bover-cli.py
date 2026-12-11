@@ -12,6 +12,7 @@ Features:
 
 import sys
 import os
+import errno
 import re
 import json
 import time
@@ -32,6 +33,7 @@ import html
 import socket
 import fcntl
 import signal
+import stat
 import http.client
 import urllib.request
 import urllib.error
@@ -99,6 +101,13 @@ except ModuleNotFoundError as exc:
     if exc.name != "bover_volume":
         raise
     from scripts import bover_volume
+
+try:
+    import bover_build
+except ModuleNotFoundError as exc:
+    if exc.name != "bover_build":
+        raise
+    from scripts import bover_build
 
 
 def validate_app_name(name: str, *, allow_gateway: bool = False) -> str:
@@ -237,11 +246,16 @@ def validate_volume_spec(vol_spec: str, app_dir: Path) -> str:
 
 
 def _atomic_write_text(path: Path, content: str, mode: Optional[int] = None):
-    """Write text atomically via a randomized temp file in the target directory (immune to predictable .tmp symlink attacks)."""
+    _atomic_write_file(path, content, mode)
+
+
+def _atomic_write_file(path: Path, content: Union[str, bytes], mode: Optional[int] = None):
+    """Atomically replace a file using a randomized temporary file beside it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as f:
+        write_mode = "wb" if isinstance(content, bytes) else "w"
+        with tempfile.NamedTemporaryFile(write_mode, dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as f:
             tmp_path = Path(f.name)
             f.write(content)
             f.flush()
@@ -1058,6 +1072,49 @@ def disable_app_systemd(name):
 # 2. CADDY GATEWAY (ALB) MANAGEMENT
 # ==============================================================================
 
+def migrate_gateway_log_permissions():
+    """Keep Caddy's existing access logs writable by Caddy and readable by Bover."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        gateway_fd = os.open(GATEWAY_DIR, directory_flags)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            log_fd = os.open("logs", directory_flags, dir_fd=gateway_fd)
+        except FileNotFoundError:
+            return
+        try:
+            gid = grp.getgrnam("bover").gr_gid
+            os.fchown(log_fd, 0, gid)
+            os.fchmod(log_fd, 0o2750)
+            for name in os.listdir(log_fd):
+                if not re.fullmatch(r".+-access(?:[-.][^/]*)?\.log(?:\.gz)?", name):
+                    continue
+                try:
+                    if not stat.S_ISREG(os.stat(name, dir_fd=log_fd, follow_symlinks=False).st_mode):
+                        continue
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=log_fd)
+                except FileNotFoundError:
+                    # Caddy can rotate a log while the node is being updated.
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.ELOOP:
+                        raise
+                    continue
+                try:
+                    info = os.fstat(fd)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        os.fchown(fd, 0, gid)
+                        os.fchmod(fd, 0o640)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(log_fd)
+    finally:
+        os.close(gateway_fd)
+
+
 def init_gateway():
     """Initialize the central Caddy ALB gateway container, network, and systemd units."""
     print("==> Initializing Lamo Gateway (Caddy ALB) and network...")
@@ -1081,6 +1138,9 @@ NODE_ENV=production
 """)
         try:
             os.chmod(shared_env, 0o640)
+            if os.geteuid() == 0:
+                shared_owner = shared_dir.stat()
+                os.chown(shared_env, shared_owner.st_uid, shared_owner.st_gid)
         except Exception:
             pass
 
@@ -1664,6 +1724,7 @@ def generate_caddy_rule(name, domain, port, target_host, redirects=None, access_
 
     log {{
         output file /var/log/caddy/{name}-access.log {{
+            mode 0640
             roll_size 20MiB
             roll_keep 5
         }}
@@ -2436,6 +2497,142 @@ def slot_container_ids(name, slot, main):
     return sorted({container_id, *(value for value in services if re.fullmatch(r"[a-f0-9]{64}", value))})
 
 
+def _deployment_env_files(app_dir):
+    shared_env = APPS_DIR / "shared" / ".env"
+    app_env = app_dir / ".env"
+    files = [shared_env] if shared_env.exists() else []
+    if app_env.exists():
+        try:
+            os.chmod(app_env, 0o640)
+        except OSError:
+            pass
+        files.append(app_env)
+    return files
+
+
+def _build_candidate(name, cfg, *, uid, port, current_slot, target_slot, target_container, commit):
+    app_dir = cfg["_app_dir"]
+    network = ensure_app_network(name)
+    proxy_ips = caddy_proxy_ips(network) if cfg.get("trust_caddy_proxy") is True else ""
+    cpu, memory = bover_build.resource_limits(cfg)
+    target = bover_build.BuildTarget(name, target_slot, target_container, commit, app_dir, uid, port,
+                                     network, proxy_ips, cpu, memory)
+
+    # Pin existing Dockerfile deployments unless the manifest explicitly opts into Compose.
+    compose_file = app_dir / "docker-compose.yml"
+    dockerfile = app_dir / "Dockerfile"
+    mode = str(cfg.get("deploy_mode") or cfg.get("type") or cfg.get("builder") or "").strip().lower()
+    prior_was_dockerfile = (current_slot and not (app_dir / f".lamo-override-{current_slot}.yml").exists()
+                            and dockerfile.exists() and mode not in ("compose", "docker-compose"))
+    if compose_file.exists() and mode != "dockerfile" and not prior_was_dockerfile:
+        services = validate_and_enumerate_compose_services(compose_file, app_dir, cfg)
+        main_service = cfg.get("service") or services[0]
+        if main_service not in services:
+            raise ValueError(f"Compose service {main_service!r} is not available in this revision")
+        env_files = _deployment_env_files(app_dir)
+        volumes = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
+        bover_build.build_compose(target, services, main_service, env_files, volumes,
+                                  run=run_cmd, write_override=_atomic_write_text)
+    elif dockerfile.exists():
+        bover_build.build_dockerfile(target, run=run_cmd)
+        env_files = _deployment_env_files(app_dir)
+        volumes = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
+        bover_build.start_dockerfile(target, env_files, volumes, run=run_cmd)
+    else:
+        raise RuntimeError("Neither docker-compose.yml nor Dockerfile found in app directory")
+
+    run_cmd(["docker", "network", "connect", network, target_container], check=False)
+
+
+def _route_backup_path(name):
+    return CONF_DIR / f".{name}.caddy-before-switch"
+
+
+def _read_route_backup(backup):
+    content = backup.read_text()
+    return None if content == "-" else bytes.fromhex(content)
+
+
+def _restore_deployment_route(path, previous):
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        _atomic_write_file(path, previous, mode=0o644)
+
+
+def _reload_deployment_route(target_container, port, health_path, health_timeout):
+    try:
+        reload_caddy(strict=True)
+    except (RuntimeError, subprocess.SubprocessError):
+        if not _dashboard_progress:
+            raise
+        report_dashboard_step("route", "recovering")
+        time.sleep(2)
+        if not run_healthcheck(target_container, port, health_path, timeout=health_timeout):
+            raise RuntimeError("The target stopped responding before retrying the Caddy reload")
+        reload_caddy(strict=True)
+        report_dashboard_step("route", "recovered")
+
+
+def _activate_deployment_route(
+    name, cfg, journal, *, target_container, port, health_path, health_timeout, resuming, state_is_committed,
+):
+    path = CONF_DIR / f"{name}.caddy"
+    backup = _route_backup_path(name)
+    if resuming and not run_healthcheck(target_container, port, health_path, timeout=health_timeout):
+        # Caddy might already be serving the candidate if Bover stopped before saving app state.
+        if journal.get("route_backup") is True and not state_is_committed:
+            _restore_deployment_route(path, _read_route_backup(backup))
+            reload_caddy(strict=True)
+        raise RuntimeError("The target container failed its health check before resuming the switch")
+
+    rule = generate_caddy_rule(
+        name, cfg["domain"], port, target_container, redirects=cfg.get("redirects") or cfg.get("redirect"),
+        access_log_skip_paths=cfg.get("access_log_skip_paths"),
+        cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
+        preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
+        wildcard_tls=cfg.get("wildcard_tls"),
+    )
+    current_rule = path.read_bytes() if path.exists() else None
+    if journal.get("route_backup") is not True:
+        # The gateway directory owns the snapshot. Its filename is outside Caddy's *.caddy import.
+        _atomic_write_text(backup, current_rule.hex() if current_rule is not None else "-", mode=0o600)
+        journal["route_backup"] = True
+        save_deploy_journal(name, journal)
+
+    _atomic_write_text(path, rule, mode=0o644)
+    try:
+        _reload_deployment_route(target_container, port, health_path, health_timeout)
+    except Exception:
+        _restore_deployment_route(path, current_rule if state_is_committed else _read_route_backup(backup))
+        raise
+
+
+def _persist_active_deployment(name, journal, *, slot, target_container, port, health_path, domain, commit):
+    # Save state immediately after traffic switch (before connection drain sleep)
+    new_state = {
+        "active_slot": slot,
+        "container": target_container,
+        "port": port,
+        "healthcheck": health_path,
+        "domain": domain,
+        "commit": commit,
+        "deployed_at": int(time.time()),
+    }
+    containers = slot_container_ids(name, slot, target_container)
+    if containers:
+        new_state["containers"] = containers
+    if journal.get("previous"):
+        new_state["previous"] = journal["previous"]
+        if journal.get("rollback"):
+            new_state["rollback_from"] = journal["previous"]["commit"]
+    save_app_state(name, new_state)
+    enable_app_systemd(name)
+
+    journal["phase"] = "drain_cleanup"
+    save_deploy_journal(name, journal)
+
+
 @guard_volume_maintenance
 def deploy_app(name, no_pull=False, triggered_by="cli", resume=False, requested_commit=None):
     """Wait for Caddy maintenance, or let the next automatic poll retry."""
@@ -2676,173 +2873,10 @@ def _deploy_app(name, no_pull, triggered_by, resume, requested_commit):
                     if old_ids and old_ids == previous.get("containers"):
                         run_cmd(["docker", "rm", "--", *old_ids])
                     save_app_state(name, state)
-                app_net = ensure_app_network(name)
-                proxy_ips = caddy_proxy_ips(app_net) if cfg.get("trust_caddy_proxy") is True else ""
-                # Computational resource limits: defaults to 0.5 CPU and 512m RAM if not specified
-                res_cfg = cfg.get("resources", {}) if isinstance(cfg.get("resources"), dict) else {}
-                raw_cpu = cfg.get("cpu") or cfg.get("cpus") or res_cfg.get("cpu") or 0.5
-                raw_mem = cfg.get("memory") or cfg.get("mem_limit") or res_cfg.get("memory") or "512m"
-
-                try:
-                    cpu_val = float(raw_cpu)
-                    cpu_limit = f"{cpu_val:.1f}" if cpu_val != int(cpu_val) else f"{int(cpu_val)}"
-                except (ValueError, TypeError):
-                    cpu_limit = "0.5"
-
-                mem_str = str(raw_mem).strip().lower()
-                if not re.match(r"^[0-9]+[kmg]?$", mem_str):
-                    mem_str = "512m"
-                mem_limit = mem_str
-
-                # Pin deploy mode so an existing Dockerfile app cannot be silently switched to Compose by a repo push
-                explicit_mode = str(cfg.get("deploy_mode") or cfg.get("type") or cfg.get("builder") or "").strip().lower()
-                prior_was_dockerfile = bool(
-                    current_slot
-                    and not (app_dir / f".lamo-override-{current_slot}.yml").exists()
-                    and (app_dir / "Dockerfile").exists()
-                    and explicit_mode not in ("compose", "docker-compose")
+                _build_candidate(
+                    name, cfg, uid=app_uid, port=port, current_slot=current_slot,
+                    target_slot=target_slot, target_container=target_container, commit=commit,
                 )
-                use_compose = (
-                    compose_file.exists()
-                    and explicit_mode != "dockerfile"
-                    and not prior_was_dockerfile
-                )
-                if use_compose:
-                    all_svcs = validate_and_enumerate_compose_services(compose_file, app_dir, cfg)
-                    main_svc = cfg.get("service") or all_svcs[0]
-                    if main_svc not in all_svcs:
-                        raise ValueError(f"Compose service {main_svc!r} is not available in this revision")
-
-                    # Collect environment files: server-wide shared first, then app-specific
-                    shared_env = APPS_DIR / "shared" / ".env"
-                    app_env = app_dir / ".env"
-                    env_files = []
-                    if shared_env.exists():
-                        env_files.append(str(shared_env))
-                    if app_env.exists():
-                        try:
-                            os.chmod(app_env, 0o640)
-                        except Exception:
-                            pass
-                        env_files.append(str(app_env))
-
-                    env_file_section = ""
-                    if env_files:
-                        env_file_section = "    env_file:\n" + "\n".join(f'      - "{f}"' for f in env_files) + "\n"
-                    proxy_env = f'    environment:\n      FORWARDED_ALLOW_IPS: "{proxy_ips}"\n' if proxy_ips else ""
-
-                    vol_section = ""
-                    app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
-                    if app_vols:
-                        vol_lines = "\n".join(f'      - "{v}"' for v in app_vols)
-                        vol_section = f"    volumes:\n{vol_lines}\n"
-
-                    # Harden secondary sidecar services too (e.g. redis/postgres) without breaking their private compose network
-                    sidecar_sections = ""
-                    for extra_svc in all_svcs:
-                        if extra_svc == main_svc:
-                            continue
-                        sidecar_sections += f"""  {extra_svc}:
-    privileged: false
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    ports: !reset []
-"""
-
-                    # Create slot-specific docker-compose override (isolated per-app network + all-service hardening;
-                    # no shared 'bover' group_add so containers cannot access sibling apps' files)
-                    override_content = f"""# Auto-generated by Lamo for slot {target_slot}
-services:
-  {main_svc}:
-    container_name: {target_container}
-    restart: unless-stopped
-    privileged: false
-    user: "{app_uid}:{app_uid}"
-    stop_grace_period: 20s
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    cpus: {cpu_limit}
-    mem_limit: {mem_limit}
-    ports: !reset []
-    expose:
-      - "{port}"
-{env_file_section}{proxy_env}{vol_section}    networks:
-      - default
-      - app_gateway
-{sidecar_sections}
-networks:
-  app_gateway:
-    name: {app_net}
-    external: true
-"""
-                    _atomic_write_text(override_file, override_content, mode=0o640)
-
-                    print(f"==> Building and starting container '{target_container}' via Docker Compose...")
-                    compose_argv = [
-                        "nice", "-n", "19", "ionice", "-c", "3",
-                        "docker", "compose", "-p", f"{name}-{target_slot}",
-                        "-f", compose_file.name, "-f", override_file.name,
-                        "up", "-d", "--build",
-                    ]
-                    run_cmd(compose_argv, cwd=app_dir)
-
-                    # Tag image with commit SHA and latest/slot for version tracking (shell=False)
-                    try:
-                        img_id = run_cmd(["docker", "inspect", "--format", "{{.Image}}", "--", target_container], capture=True, check=False)
-                        if img_id:
-                            if commit and commit not in ("unknown", "n/a") and re.fullmatch(r"[a-fA-F0-9]{7,64}", str(commit)):
-                                run_cmd(["docker", "tag", img_id, f"{name}:{commit}"], check=False)
-                            run_cmd(["docker", "tag", img_id, f"{name}:{target_slot}"], check=False)
-                            run_cmd(["docker", "tag", img_id, f"{name}:latest"], check=False)
-                    except Exception:
-                        pass
-                elif (app_dir / "Dockerfile").exists():
-                    print(f"==> Building Dockerfile for '{target_container}' with background priority (nice)...")
-                    build_argv = ["nice", "-n", "19", "ionice", "-c", "3", "docker", "build", "-t", f"{name}:{target_slot}", "-t", f"{name}:latest"]
-                    if commit and commit not in ("unknown", "n/a") and re.fullmatch(r"[a-fA-F0-9]{7,64}", str(commit)):
-                        build_argv.extend(["-t", f"{name}:{commit}"])
-                    build_argv.append(".")
-                    run_cmd(build_argv, cwd=app_dir)
-
-                    shared_env = APPS_DIR / "shared" / ".env"
-                    app_env = app_dir / ".env"
-                    docker_run_argv = [
-                        "docker", "run", "-d",
-                        "--name", target_container,
-                        "--network", app_net,
-                        "--user", f"{app_uid}:{app_uid}",
-                        "--security-opt", "no-new-privileges:true",
-                        "--pids-limit", "256",
-                        "--cpus", cpu_limit,
-                        "-m", mem_limit,
-                        "--restart", "unless-stopped",
-                    ]
-                    if shared_env.exists():
-                        docker_run_argv.extend(["--env-file", str(shared_env)])
-                    if app_env.exists():
-                        try:
-                            os.chmod(app_env, 0o640)
-                        except Exception:
-                            pass
-                        docker_run_argv.extend(["--env-file", str(app_env)])
-                    if proxy_ips:
-                        docker_run_argv.extend(["--env", f"FORWARDED_ALLOW_IPS={proxy_ips}"])
-
-                    app_vols = resolve_app_volumes(cfg, app_dir) + resolve_secret_mounts(cfg, app_dir)
-                    for vol in app_vols:
-                        docker_run_argv.extend(["-v", vol])
-                    docker_run_argv.append(f"{name}:{target_slot}")
-
-                    run_cmd(["docker", "rm", "-f", target_container], check=False)
-                    override_file.unlink(missing_ok=True)
-                    run_cmd(docker_run_argv, cwd=app_dir)
-                else:
-                    raise RuntimeError("Neither docker-compose.yml nor Dockerfile found in app directory")
-
-                # Ensure container is attached to its isolated per-app network (and Caddy is attached too)
-                run_cmd(["docker", "network", "connect", app_net, target_container], check=False)
 
                 journal["phase"] = "healthcheck"
                 save_deploy_journal(name, journal)
@@ -2927,10 +2961,6 @@ networks:
             report_dashboard_step("route")
             print(f"==> Routing traffic in Caddy to '{target_container}:{port}'...")
             try:
-                if phase == "switch_traffic" and not run_healthcheck(
-                    target_container, port, health_path, timeout=health_timeout,
-                ):
-                    raise RuntimeError("The target container failed its health check before resuming the switch")
                 if "previous" not in journal:
                     previous_ids = slot_container_ids(name, current_slot, old_container) if old_container else []
                     journal["previous"] = {
@@ -2939,38 +2969,17 @@ networks:
                         "healthcheck": state.get("healthcheck") or cfg.get("healthcheck", "/"),
                     } if previous_ids else None
                     save_deploy_journal(name, journal)
-                CONF_DIR.mkdir(parents=True, exist_ok=True)
-                caddy_file = CONF_DIR / f"{name}.caddy"
-                prev_caddy = caddy_file.read_bytes() if caddy_file.exists() else None
-                new_rule = generate_caddy_rule(
-                    name, domain, port, target_container, redirects=cfg.get("redirects") or cfg.get("redirect"),
-                    access_log_skip_paths=cfg.get("access_log_skip_paths"),
-                    cloudflare_proxy_cidrs=cfg.get("cloudflare_proxy_cidrs"),
-                    preserve_upstream_security_headers=cfg.get("preserve_upstream_security_headers") is True,
-                    wildcard_tls=cfg.get("wildcard_tls"),
+                _activate_deployment_route(
+                    name, cfg, journal, target_container=target_container, port=port,
+                    health_path=health_path, health_timeout=health_timeout,
+                    resuming=phase == "switch_traffic",
+                    state_is_committed=state.get("active_slot") == target_slot,
                 )
-                _atomic_write_text(caddy_file, new_rule, mode=0o644)
-                try:
-                    try:
-                        reload_caddy(strict=True)
-                    except (RuntimeError, subprocess.SubprocessError):
-                        if not _dashboard_progress:
-                            raise
-                        report_dashboard_step("route", "recovering")
-                        time.sleep(2)
-                        if not run_healthcheck(target_container, port, health_path, timeout=health_timeout):
-                            raise RuntimeError("The target stopped responding before retrying the Caddy reload")
-                        reload_caddy(strict=True)
-                        report_dashboard_step("route", "recovered")
-                except Exception:
-                    if prev_caddy is None:
-                        caddy_file.unlink(missing_ok=True)
-                    else:
-                        caddy_file.write_bytes(prev_caddy)
-                    raise
             except Exception as exc:
-                if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-                    print(exc.stderr.rstrip(), file=sys.stderr)
+                if isinstance(exc, subprocess.CalledProcessError):
+                    for output in (exc.stdout, exc.stderr):
+                        if output:
+                            print(output.rstrip(), file=sys.stderr)
                 print(f"[DEPLOYMENT FAILED] Could not switch traffic for '{name}': {exc}", file=sys.stderr)
                 error = "No se pudo activar la nueva ruta en Caddy. Bover volverá a intentarlo."
                 record_deployment_finish(deploy_id, "FAILED", error_message=error)
@@ -2979,28 +2988,10 @@ networks:
                     return False
                 raise
 
-            # Save state immediately after traffic switch (before connection drain sleep)
-            new_state = {
-                "active_slot": target_slot,
-                "container": target_container,
-                "port": port,
-                "healthcheck": health_path,
-                "domain": domain,
-                "commit": commit,
-                "deployed_at": int(time.time()),
-            }
-            containers = slot_container_ids(name, target_slot, target_container)
-            if containers:
-                new_state["containers"] = containers
-            if journal.get("previous"):
-                new_state["previous"] = journal["previous"]
-                if rollback:
-                    new_state["rollback_from"] = journal["previous"]["commit"]
-            save_app_state(name, new_state)
-            enable_app_systemd(name)
-
-            journal["phase"] = "drain_cleanup"
-            save_deploy_journal(name, journal)
+            _persist_active_deployment(
+                name, journal, slot=target_slot, target_container=target_container,
+                port=port, health_path=health_path, domain=domain, commit=commit,
+            )
 
         # ------------------------------------------------------------------
         # PHASE 5: DRAIN OLD SLOT, AUDIT LOG & PRUNE
@@ -3034,7 +3025,12 @@ networks:
         prune_app_versions(name, keep_versions=keep_versions)
         refresh_docker_cache()
 
-        # Clear deployment checkpoint journal upon full completion
+        # Clear deployment checkpoint journal upon full completion.
+        if journal.get("route_backup") is True:
+            try:
+                _route_backup_path(name).unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"WARNING: Could not remove the previous route snapshot: {exc}", file=sys.stderr)
         clear_deploy_journal(name)
 
         print("=" * 80)
@@ -9491,6 +9487,7 @@ def main():
 
     # init
     subparsers.add_parser("init", help="Initialize Caddy ALB gateway, systemd units, and metrics timer")
+    subparsers.add_parser("gateway-log-permissions", help="Migrate access log permissions on this node")
 
     # add
     add_p = subparsers.add_parser("add", help="Add an application (interactive wizard or flag-based)")
@@ -9737,9 +9734,10 @@ def main():
         sys.exit(1)
 
     # Principle of least privilege: drop root privileges to 'bover' daemon user
-    if args.command in ("secret", "caddy-dns-install", "wildcard-dns") and os.geteuid() != 0:
+    if args.command in ("secret", "caddy-dns-install", "wildcard-dns", "gateway-log-permissions") and os.geteuid() != 0:
         parser.error("this command requires root")
-    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns", "volume"):
+    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns",
+                            "gateway-log-permissions", "volume"):
         drop_privileges_to_bover()
 
     if args.command == "volume":
@@ -9750,6 +9748,11 @@ def main():
             sys.exit(1)
     elif args.command == "init":
         init_gateway()
+    elif args.command == "gateway-log-permissions":
+        try:
+            migrate_gateway_log_permissions()
+        except OSError as exc:
+            parser.exit(1, f"ERROR: Cannot migrate Caddy access log permissions: {exc}\n")
     elif args.command == "systemd":
         install_systemd_units()
     elif args.command == "secret":

@@ -1342,6 +1342,7 @@ def cmd_update_node(cfg):
             "-P", str(cfg["SSH_PORT"]),
             "--",
             str(BASE_DIR / "scripts" / "bover-cli.py"),
+            str(BASE_DIR / "scripts" / "bover_build.py"),
             str(BASE_DIR / "scripts" / "bover_volume.py"),
             str(BASE_DIR / "scripts" / "mount-boot-volume.sh"),
             str(BASE_DIR / "templates" / "systemd" / "bover-boot-volume@.service"),
@@ -1353,6 +1354,7 @@ def cmd_update_node(cfg):
         helper_staged = shlex.quote(f"{stage_dir}/bover-helper.sh")
         wrapper_cmd = (
             "sudo mkdir -p /usr/local/lib/bover && "
+            f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_build.py')} /usr/local/lib/bover/bover_build.py && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_volume.py')} /usr/local/lib/bover/bover_volume.py && "
             f"sudo install -D -m 0755 {shlex.quote(stage_dir + '/mount-boot-volume.sh')} /usr/local/libexec/bover-mount-boot-volume && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover-boot-volume@.service')} /etc/systemd/system/ && "
@@ -1361,6 +1363,7 @@ def cmd_update_node(cfg):
             "sudo chmod -R 755 /usr/local/lib/bover && "
             "printf '#!/usr/bin/env python3\\nimport sys\\nsys.path.insert(0, \"/usr/local/lib/bover\")\\nfrom bover_cli import main\\nif __name__ == \"__main__\":\\n    main()\\n' | sudo tee /usr/local/bin/bover >/dev/null && "
             "sudo chmod 755 /usr/local/bin/bover && "
+            "sudo /usr/local/bin/bover gateway-log-permissions && "
         )
 
         helper_path = BASE_DIR / "scripts" / "bover-helper.sh"

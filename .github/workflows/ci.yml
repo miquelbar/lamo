@@ -24,15 +24,25 @@ jobs:
 
       - name: Verify Python syntax compilation
         run: |
-          python3 -m py_compile lamo scripts/bover-cli.py scripts/bover_build.py scripts/state.py scripts/generate_branding.py
+          python3 -m py_compile lamo scripts/bover-cli.py scripts/bover_build.py scripts/bover_backup.py scripts/state.py scripts/generate_branding.py
 
       - name: Verify Bash scripts syntax
         run: |
           bash -n scripts/*.sh
 
+      - name: Install backup test tools
+        run: |
+          if ! command -v age >/dev/null || ! command -v zstd >/dev/null || ! command -v cryptsetup >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y age zstd cryptsetup
+          fi
+
       - name: Run unit test suite
         run: |
           make test
+
+      - name: Verify backups with age and a disposable LUKS2 volume
+        run: sudo bash tests/e2e-backup-luks.sh
 
       - name: Reproduce and verify Git permission recovery as separate users
         run: sudo bash tests/git-permission-recovery.sh

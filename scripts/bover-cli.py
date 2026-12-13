@@ -96,6 +96,13 @@ GITHUB_PINNED_KNOWN_HOSTS = (
 
 
 try:
+    import bover_backup
+except ModuleNotFoundError as exc:
+    if exc.name != "bover_backup":
+        raise
+    from scripts import bover_backup
+
+try:
     import bover_volume
 except ModuleNotFoundError as exc:
     if exc.name != "bover_volume":
@@ -1014,6 +1021,11 @@ WantedBy=timers.target
             except Exception:
                 pass
 
+    Path("/etc/tmpfiles.d/bover-backup.conf").write_text(
+        "f /run/lamo-backup.lock 0660 bover bover - -\n"
+    )
+    run_cmd(["systemd-tmpfiles", "--create", "/etc/tmpfiles.d/bover-backup.conf"])
+
     # Reload systemd and enable baseline services
     run_cmd("systemctl daemon-reload")
     run_cmd("systemctl enable --now bover-gateway.service 2>/dev/null || true")
@@ -1024,6 +1036,7 @@ WantedBy=timers.target
     run_cmd("systemctl enable --now bover-audit.timer 2>/dev/null || true")
     run_cmd("systemctl enable --now bover-watchdog.timer 2>/dev/null || true")
     run_cmd("systemctl enable bover-boot-notify.service 2>/dev/null || true")
+    bover_backup.reconcile(iter_valid_app_configs, _atomic_write_text, declared_app_volumes)
     print("==> Hardened systemd units installed: bover-gateway, bover-app@<name>, bover-metrics.timer, bover-autodeploy.timer, bover-backup.timer, bover-cron.timer, bover-audit.timer, bover-watchdog.timer, bover-upgrades-notify.service, bover-boot-notify.service.")
 
 
@@ -1892,7 +1905,7 @@ def load_app_config(name: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def save_app_config(name: str, data: Dict[str, Any]) -> Path:
+def save_app_config(name: str, data: Dict[str, Any], *, disable_invalid_backup=False) -> Path:
     """Atomically save application configuration to /opt/apps/<name>/app.json."""
     validate_app_name(name)
     app_dir = APPS_DIR / name
@@ -1900,6 +1913,11 @@ def save_app_config(name: str, data: Dict[str, Any]) -> Path:
     cfg_path = data.get("_config_path") if isinstance(data.get("_config_path"), Path) else (app_dir / "app.json")
     clean_data = {k: v for k, v in data.items() if not str(k).startswith("_")}
     clean_data["name"] = name
+    if "backup" in clean_data:
+        if not (disable_invalid_backup and clean_data["backup"].get("enabled") is False):
+            _, sources, _ = bover_backup.configuration(clean_data)
+            bover_backup.bind_paths(clean_data, declared_app_volumes(clean_data, app_dir), sources)
+        clean_data["auto_backup"] = False
     _atomic_write_text(cfg_path, json.dumps(clean_data, indent=2), mode=0o640)
     return cfg_path
 
@@ -3392,6 +3410,14 @@ def remove_app(name, keep_data=False, force=False):
             print("\nDecommission aborted.")
             return
 
+    if cfg and isinstance(cfg.get("backup"), dict):
+        bover_backup.set_enabled(sys.modules[__name__], name, False)
+        helper = Path("/usr/local/bin/bover-helper")
+        if helper.exists():
+            result = subprocess.run(["sudo", "-n", str(helper), "disable-backup-timers", name])
+            if result.returncode:
+                print("WARNING: Backup scheduling is disabled. Run 'sudo bover backup reconcile' to remove stale units.")
+
     print("")
     print("=" * 70)
     print(f" ==> Decommissioning Application '{name}'...")
@@ -4726,7 +4752,7 @@ def show_app_status(target_app: str):
     commit = (state.get("commit") or "-")[:7]
     health_path = cfg.get("healthcheck", "/")
     auto_cd = "enabled" if cfg.get("auto_deploy") else "disabled"
-    auto_bk = "enabled" if cfg.get("auto_backup") else "disabled"
+    auto_bk = "enabled" if bover_backup.scheduled(cfg) else "disabled"
     cpu_lim = cfg.get("cpu", "0.5")
     mem_lim = cfg.get("memory", "512m")
 
@@ -4897,7 +4923,7 @@ def show_app_config(app_name: str, as_json: bool = False, show_secrets: bool = F
     memory = cfg.get("memory", "512m")
     keep_versions = cfg.get("keep_versions", 3)
     auto_deploy = "enabled" if cfg.get("auto_deploy", False) else "disabled"
-    auto_backup = "enabled" if cfg.get("auto_backup", False) else "disabled"
+    auto_backup = "enabled" if bover_backup.scheduled(cfg) else "disabled"
 
     active_slot = state.get("active_slot", "-")
     container = state.get("container", f"{app_name}-{active_slot}" if active_slot != "-" else "-")
@@ -5108,7 +5134,7 @@ def show_stats(target_app=None):
                         raw_domain = d.get("domain", "-")
                         domain = (raw_domain[:17] + "…") if len(raw_domain) > 18 else raw_domain
                         auto_cd = d.get("auto_deploy")
-                        auto_bk = d.get("auto_backup")
+                        auto_bk = bover_backup.scheduled(d)
                         if auto_cd and auto_bk:
                             auto_s = "cd + bk"
                         elif auto_cd:
@@ -6273,7 +6299,7 @@ def migrate_plaintext_s3_vault() -> bool:
     return False
 
 
-def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = None, secret_key: Optional[str] = None, bucket: Optional[str] = None, encrypt_backups: Optional[bool] = None):
+def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = None, secret_key: Optional[str] = None, bucket: Optional[str] = None, encrypt_backups: Optional[bool] = None, *, age_recipient=None, jurisdiction=None, endpoint_url=None, v2_prompt=False, destination="default"):
     """Interactive or parameter-based secure Cloudflare R2 / S3 credentials configuration (encrypted at rest)."""
     VAULT_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -6281,7 +6307,9 @@ def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = N
     except Exception:
         pass
 
-    existing = load_s3_config() or {}
+    secret = bover_backup.destination_secret(destination)
+    saved = load_s3_config() if destination == "default" else load_vault_secret(secret)
+    existing = saved if isinstance(saved, dict) else {}
 
     if not account_id:
         curr = existing.get("account_id", "")
@@ -6331,15 +6359,39 @@ def configure_s3(account_id: Optional[str] = None, access_key: Optional[str] = N
         "encrypt_backups": bool(existing.get("encrypt_backups", True) if encrypt_backups is None else encrypt_backups),
         "configured_at": datetime.now(timezone.utc).isoformat(),
     }
-    save_vault_secret("s3", s3_data)
-    # Remove legacy plaintext s3.json if present
-    for legacy in {VAULT_DIR / "s3.json", S3_CONFIG_FILE}:
-        if legacy.exists():
-            try:
-                legacy.unlink()
-            except OSError:
-                pass
-    print("✓ Cloudflare R2 backup credentials saved encrypted in vault (/opt/apps/.vault/s3.enc mode 0600).")
+    for field in ("endpoint_url", "jurisdiction", "age_recipient"):
+        if field in existing:
+            s3_data[field] = existing[field]
+    if v2_prompt:
+        jurisdiction = input(f"R2 jurisdiction (default/eu) [{s3_data.get('jurisdiction', 'default')}]: ").strip() or jurisdiction
+        age_recipient = input("Public age recipient [unchanged]: ").strip() or age_recipient
+    if jurisdiction is not None:
+        if jurisdiction not in ("default", "eu"):
+            raise ValueError("Unsupported backup jurisdiction")
+        s3_data["jurisdiction"] = jurisdiction
+        s3_data.pop("endpoint_url", None)
+    if endpoint_url is not None:
+        s3_data["endpoint_url"] = endpoint_url
+    if age_recipient is not None:
+        bover_backup.validate_recipient(age_recipient)
+        s3_data["age_recipient"] = age_recipient
+    if destination != "default" or jurisdiction is not None or endpoint_url is not None or age_recipient is not None:
+        opts = bover_backup.remote_options(sys.modules[__name__], s3_data)
+        if jurisdiction is not None and endpoint_url is None:
+            s3_data["endpoint_url"] = opts["endpoint_url"]
+        ok, error = s3_sigv4_list(**opts)
+        if not ok:
+            raise RuntimeError(f"Unable to validate backup destination: {error}")
+    save_vault_secret(secret, s3_data)
+    if destination == "default":
+        # Remove legacy plaintext default credentials after saving the encrypted copy.
+        for legacy in {VAULT_DIR / "s3.json", S3_CONFIG_FILE}:
+            if legacy.exists():
+                try:
+                    legacy.unlink()
+                except OSError:
+                    pass
+    print(f"✓ Backup destination '{destination}' saved encrypted in Bover's vault.")
 
 
 def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: Union[bytes, Path], access_key: str, secret_key: str, region: str = "auto") -> Tuple[bool, str]:
@@ -6387,7 +6439,7 @@ def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: Union[bytes, Pa
     signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     auth_header = f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
 
-    content_type = "application/octet-stream" if str(key).endswith(".enc") else "application/gzip"
+    content_type = "application/octet-stream" if str(key).endswith((".enc", ".age")) else "application/gzip"
     req = urllib.request.Request(
         full_url,
         data=body_obj,
@@ -6420,7 +6472,7 @@ def s3_sigv4_put(endpoint_url: str, bucket: str, key: str, data: Union[bytes, Pa
                 pass
 
 
-def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secret_key: str, region: str = "auto") -> Tuple[bool, Union[bytes, str]]:
+def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secret_key: str, region: str = "auto", *, destination=None, limit=None) -> Tuple[bool, Union[bytes, str]]:
     """
     Download object payload from S3 / Cloudflare R2 using AWS Signature Version 4.
     Enforces HTTPS, percent-encodes keys, caps payload size, and blocks 3xx redirects.
@@ -6472,7 +6524,15 @@ def s3_sigv4_get(endpoint_url: str, bucket: str, key: str, access_key: str, secr
     try:
         with _s3_open(req, timeout=120) as resp:
             if resp.status in (200, 206):
-                return True, _read_capped(resp, MAX_S3_GET_BYTES)
+                if destination is None:
+                    return True, _read_capped(resp, MAX_S3_GET_BYTES)
+                remaining = limit
+                while chunk := resp.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        return False, "Downloaded backup exceeds expected size"
+                    destination.write(chunk)
+                return True, ""
             return False, f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
         body = _read_capped(e, 4096).decode("utf-8", errors="replace")
@@ -7181,6 +7241,15 @@ def _stage_data_dir_safe(src_root: Path, dst_root: Path, verified_databases: Lis
 
 @guard_volume_maintenance
 def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, float]:
+    try:
+        # Keep the v1 signature and result contract for its existing callers.
+        with bover_backup.lock(APPS_DIR):
+            return _run_legacy_backup(app_name, notify)
+    except TimeoutError as exc:
+        return False, str(exc), 0, 0.0
+
+
+def _run_legacy_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, float]:
     """
     Perform a consistent hot backup of an app's data directory and upload to Cloudflare R2.
     For SQLite databases, runs non-blocking hot backup (sqlite3.backup).
@@ -7193,6 +7262,9 @@ def run_app_backup(app_name: str, notify: bool = True) -> Tuple[bool, str, int, 
         err = f"App '{app_name}' configuration not found in /opt/apps/"
         print(f"ERROR: {err}")
         return False, err, 0, 0.0
+
+    if "backup" in cfg:
+        return False, "This app uses backup v2. Specify --tier intraday or --tier daily.", 0, 0.0
 
     s3_cfg = load_s3_config()
     if not s3_cfg:
@@ -7481,6 +7553,10 @@ def process_backup_retries(now_ts: Optional[int] = None) -> List[Dict[str, Any]]
         attempt = r["attempt"]
         max_attempts = r["max_attempts"]
 
+        if "backup" in (load_app_config(app) or {}):
+            with get_db() as conn:
+                conn.execute("UPDATE backup_retries SET status = 'cancelled' WHERE id = ?", (retry_id,))
+            continue
         print(f"==> Processing scheduled backup retry {attempt}/{max_attempts} for '{app}'...")
         success, r2_key_or_err, file_size, duration = run_app_backup(app, notify=False)
 
@@ -7636,7 +7712,7 @@ def backup_all():
     """Run automated backup for all applications with auto_backup enabled (directory-bound)."""
     apps_to_backup = []
     for name, _cfg_path, d in iter_valid_app_configs():
-        if d.get("auto_backup") in (True, "yes", "true", 1):
+        if bover_backup.legacy_scheduled(d):
             apps_to_backup.append(name)
 
     if not apps_to_backup:
@@ -9602,11 +9678,26 @@ def main():
     bk_sub.add_parser("all", help="Run automated backup for all apps with auto_backup enabled")
     bk_run_p = bk_sub.add_parser("run", help="Run immediate backup for one or more applications")
     bk_run_p.add_argument("apps", nargs="+", help="Application name(s) to back up")
+    bk_run_p.add_argument("--tier", choices=bover_backup.TIERS)
+    bk_run_p.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+    for operation in ("status", "enable", "disable"):
+        bk_sub.add_parser(operation).add_argument("app")
+    bk_toggle = bk_sub.add_parser("set-enabled", help=argparse.SUPPRESS)
+    bk_toggle.add_argument("app")
+    bk_toggle.add_argument("enabled", choices=("yes", "no"))
+    bk_sub.add_parser("reconcile")
+    bk_sub.add_parser("retry-v2", help=argparse.SUPPRESS)
     bk_cfg_p = bk_sub.add_parser("config", help="Configure Cloudflare R2 / S3 credentials securely")
     bk_cfg_p.add_argument("--account-id", help="Cloudflare Account ID")
     bk_cfg_p.add_argument("--access-key", help="R2 Access Key ID")
     bk_cfg_p.add_argument("--secret-key", help="R2 Secret Access Key")
     bk_cfg_p.add_argument("--bucket", help="R2 Bucket Name")
+
+    bk_cfg_p.add_argument("--destination", default="default", help="Named v2 destination in the vault")
+    bk_cfg_p.add_argument("--age-recipient")
+    bk_cfg_p.add_argument("--jurisdiction", choices=("default", "eu"))
+    bk_cfg_p.add_argument("--endpoint-url")
+    bk_cfg_p.add_argument("--v2", action="store_true", help="Prompt for jurisdiction and public age recipient")
 
     bk_ls_p = bk_sub.add_parser("list", aliases=["ls"], help="List backup archives available in Cloudflare R2")
     bk_ls_p.add_argument("app", nargs="?", default=None, help="Optional application name")
@@ -9736,7 +9827,10 @@ def main():
     # Principle of least privilege: drop root privileges to 'bover' daemon user
     if args.command in ("secret", "caddy-dns-install", "wildcard-dns", "gateway-log-permissions") and os.geteuid() != 0:
         parser.error("this command requires root")
-    if args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns",
+    backup_admin = args.command == "backup" and args.backup_action in ("enable", "disable", "reconcile")
+    if backup_admin and os.geteuid() != 0:
+        parser.error("this backup command requires root")
+    if not backup_admin and args.command not in ("init", "systemd", "secret", "caddy-dns-install", "wildcard-dns",
                             "gateway-log-permissions", "volume"):
         drop_privileges_to_bover()
 
@@ -9915,17 +10009,53 @@ def main():
                 sys.exit(1)
             configure_telegram(token, chat_id, test=True)
     elif args.command == "backup":
+        backup_api = sys.modules[__name__]
         if args.backup_action == "config":
-            configure_s3(
-                account_id=getattr(args, "account_id", None),
-                access_key=getattr(args, "access_key", None),
-                secret_key=getattr(args, "secret_key", None),
-                bucket=getattr(args, "bucket", None),
-            )
+            try:
+                configure_s3(
+                    account_id=args.account_id, access_key=args.access_key,
+                    secret_key=args.secret_key, bucket=args.bucket,
+                    age_recipient=args.age_recipient, jurisdiction=args.jurisdiction,
+                    endpoint_url=args.endpoint_url, v2_prompt=args.v2, destination=args.destination,
+                )
+            except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                parser.exit(1, f"ERROR: {exc}\n")
+        elif args.backup_action in ("status", "enable", "disable", "set-enabled", "reconcile"):
+            try:
+                if args.backup_action == "status":
+                    bover_backup.status(backup_api, validate_app_name(args.app))
+                elif args.backup_action == "reconcile":
+                    bover_backup.reconcile(iter_valid_app_configs, _atomic_write_text, declared_app_volumes)
+                elif args.backup_action == "set-enabled":
+                    bover_backup.set_enabled(backup_api, validate_app_name(args.app), args.enabled == "yes")
+                else:
+                    app = validate_app_name(args.app)
+                    enabled = "yes" if args.backup_action == "enable" else "no"
+                    subprocess.run(["runuser", "-u", "bover", "--", "/usr/local/bin/bover",
+                                    "backup", "set-enabled", app, enabled], check=True)
+                    try:
+                        bover_backup.reconcile(iter_valid_app_configs, _atomic_write_text, declared_app_volumes)
+                    except (OSError, subprocess.SubprocessError):
+                        if enabled == "yes":
+                            subprocess.run(["runuser", "-u", "bover", "--", "/usr/local/bin/bover",
+                                            "backup", "set-enabled", app, "no"], check=True)
+                        raise
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                parser.exit(1, f"ERROR: {exc}\n")
         elif args.backup_action in ("all", "run-all"):
             backup_all()
         elif args.backup_action == "run":
-            run_backups_batch(args.apps)
+            if args.tier or args.scheduled:
+                if not args.tier or len(args.apps) != 1:
+                    parser.error("v2 requires one app and a tier")
+                try:
+                    bover_backup.run(backup_api, args.apps[0], args.tier, automated=args.scheduled)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    parser.exit(1, f"ERROR: {exc}\n")
+            else:
+                if any("backup" in (load_app_config(app) or {}) for app in args.apps):
+                    parser.error("Specify --tier intraday or --tier daily for v2 applications")
+                run_backups_batch(args.apps)
         elif args.backup_action in ("list", "ls"):
             cmd_backup_list(getattr(args, "app", None))
         elif args.backup_action in ("verify", "check", "test"):
@@ -9942,6 +10072,9 @@ def main():
             cmd_backup_retries()
         elif args.backup_action == "process-retries":
             process_backup_retries()
+            bover_backup.process_retries(backup_api, int(time.time()))
+        elif args.backup_action == "retry-v2":
+            bover_backup.process_retries(backup_api, int(time.time()))
         else:
             bk_p.print_help()
     elif args.command in ("cron", "crons"):

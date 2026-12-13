@@ -43,6 +43,20 @@ if [[ "${ACTION}" == "systemctl" ]]; then
     exec /bin/systemctl "${VERB}" -- "bover-app@${APP_NAME}.service"
 fi
 
+# Decommissioning can remove only the named app's backup timers.
+if [[ "${ACTION}" == "disable-backup-timers" ]]; then
+    [[ "$#" -eq 2 ]] || exit 1
+    validate_app_name "${ARG2}"
+    for tier in intraday daily; do
+        stem="bover-backup-v2-${ARG2}-${tier}"
+        if [[ -f "/etc/systemd/system/${stem}.timer" ]]; then
+            /bin/systemctl disable --now -- "${stem}.timer"
+            rm -f -- "/etc/systemd/system/${stem}.timer" "/etc/systemd/system/${stem}.service"
+        fi
+    done
+    exec /bin/systemctl daemon-reload
+fi
+
 # Read only the authorization metadata from the root-owned credential directory.
 if [[ "${ACTION}" == "gateway-acl" ]]; then
     [[ "$#" -eq 1 ]] || exit 1

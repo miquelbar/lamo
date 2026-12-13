@@ -1386,6 +1386,7 @@ def cmd_update_node(cfg):
             str(BASE_DIR / "scripts" / "bover-cli.py"),
             str(BASE_DIR / "scripts" / "bover_build.py"),
             str(BASE_DIR / "scripts" / "bover_volume.py"),
+            str(BASE_DIR / "scripts" / "bover_backup.py"),
             str(BASE_DIR / "scripts" / "mount-boot-volume.sh"),
             str(BASE_DIR / "templates" / "systemd" / "bover-boot-volume@.service"),
             f"{cfg['ADMIN_USER']}@{cfg['SERVER_IP']}:{stage_dir}/",
@@ -1398,6 +1399,7 @@ def cmd_update_node(cfg):
             "sudo mkdir -p /usr/local/lib/bover && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_build.py')} /usr/local/lib/bover/bover_build.py && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_volume.py')} /usr/local/lib/bover/bover_volume.py && "
+            f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_backup.py')} /usr/local/lib/bover/bover_backup.py && "
             f"sudo install -D -m 0755 {shlex.quote(stage_dir + '/mount-boot-volume.sh')} /usr/local/libexec/bover-mount-boot-volume && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover-boot-volume@.service')} /etc/systemd/system/ && "
             f"sudo install -m 0644 {cli_staged} /usr/local/lib/bover/bover_cli.py && "
@@ -2064,6 +2066,39 @@ def cmd_app_volume(cfg, args):
         sys.exit(result)
 
 
+def cmd_backup_recovery(args):
+    import importlib.util
+    from scripts import bover_backup
+
+    app = validate_app_name(args.app_names[0])
+    if len(args.app_names) != 1:
+        raise SystemExit("Specify one application")
+    spec = importlib.util.spec_from_file_location("bover_recovery", BASE_DIR / "scripts" / "bover-cli.py")
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    try:
+        if not args.access_file:
+            raise ValueError("Provide --access-file with operator-side R2 access")
+        remote = bover_backup.operator_remote(api, Path(args.access_file))
+        if args.action_or_app in ("list", "ls"):
+            for key in bover_backup.manifest_keys(api, remote, app, args.tier):
+                print(key)
+            return
+        if not args.identity or (args.action_or_app == "restore" and not args.output):
+            raise ValueError("Provide --identity and, for restore, --output")
+        identity = Path(args.identity).expanduser().resolve(strict=True)
+        if args.output:
+            output = Path(args.output).expanduser().absolute()
+            bover_backup.restore(api, remote, app, args.tier, args.key, identity, output)
+        else:
+            if not args.work_dir:
+                raise ValueError("Provide --work-dir on encrypted operator storage")
+            with tempfile.TemporaryDirectory(dir=Path(args.work_dir).expanduser()) as working:
+                bover_backup.restore(api, remote, app, args.tier, args.key, identity, Path(working) / "data")
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Backup recovery: {exc}") from exc
+
+
 def cmd_app_action(base_cfg, args):
     """Handle application lifecycle and observability subcommands."""
     action = getattr(args, "app_action", None)
@@ -2077,6 +2112,14 @@ def cmd_app_action(base_cfg, args):
             run_ssh(cfg, "sudo -u bover bover list")
         else:
             cmd_list_apps_multi(base_cfg, None)
+        return
+
+    if action == "backup" and getattr(args, "tier", None) and args.action_or_app in (
+        "list", "ls", "verify", "check", "test", "restore",
+    ):
+        if not args.app_names:
+            raise SystemExit("Specify an application")
+        cmd_backup_recovery(args)
         return
 
     cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_node", None))
@@ -2182,7 +2225,26 @@ def cmd_app_action(base_cfg, args):
         action_or_app = getattr(args, "action_or_app", "all")
         app_names = getattr(args, "app_names", []) or []
         if action_or_app == "config":
-            run_ssh(cfg, "sudo -u bover bover backup config", interactive=True)
+            destination = getattr(args, "destination", None)
+            if getattr(args, "v2", False) or destination:
+                from scripts.bover_backup import destination_name
+
+                options = ["--v2"]
+                if destination:
+                    options.extend(["--destination", destination_name(destination)])
+                run_ssh(cfg, "command -v age >/dev/null && command -v zstd >/dev/null || "
+                             "sudo apt-get install -y age zstd")
+                run_ssh(cfg, f"sudo -u bover bover backup config {shlex.join(options)}", interactive=True)
+            else:
+                run_ssh(cfg, "sudo -u bover bover backup config", interactive=True)
+        elif action_or_app in ("status", "enable", "disable"):
+            if len(app_names) != 1:
+                raise SystemExit("Specify one application")
+            app = shlex.quote(validate_app_name(app_names[0]))
+            sudo = "sudo -u bover" if action_or_app == "status" else "sudo"
+            run_ssh(cfg, f"{sudo} bover backup {action_or_app} {app}")
+        elif action_or_app == "restore":
+            raise SystemExit("Specify --tier intraday or --tier daily")
         elif action_or_app in ("all", "run-all"):
             run_ssh(cfg, "sudo -u bover bover backup all")
         elif action_or_app in ("list", "ls"):
@@ -2206,7 +2268,11 @@ def cmd_app_action(base_cfg, args):
                 print("Error: Application name required for 'backup run <app...>'")
                 sys.exit(1)
             safe_apps = [shlex.quote(validate_app_name(a)) for a in app_names]
-            run_ssh(cfg, f"sudo -u bover bover backup run {' '.join(safe_apps)}")
+            tier = getattr(args, "tier", None)
+            if tier and len(safe_apps) != 1:
+                raise SystemExit("Specify one application for a v2 backup")
+            suffix = f" --tier {shlex.quote(tier)}" if tier else ""
+            run_ssh(cfg, f"sudo -u bover bover backup run {' '.join(safe_apps)}{suffix}")
         else:
             all_apps = [action_or_app] + app_names
             safe_apps = [shlex.quote(validate_app_name(a)) for a in all_apps]
@@ -2492,6 +2558,13 @@ Examples:
     abk_p = app_sub.add_parser("backup", help="Manage automated Cloudflare R2 / S3 backups")
     abk_p.add_argument("action_or_app", nargs="?", default="all", help="'config', 'all', 'list', 'verify', 'run', or application name(s)")
     abk_p.add_argument("app_names", nargs="*", default=[], help="Application name(s)")
+    abk_p.add_argument("--tier", choices=("intraday", "daily"))
+    abk_p.add_argument("--destination", help="Named v2 destination for backup config")
+    abk_p.add_argument("--v2", action="store_true", help="Configure v2 destination and public age recipient")
+    abk_p.add_argument("--access-file", help="Operator-side R2 credentials JSON")
+    abk_p.add_argument("--identity", help="Local age identity file")
+    abk_p.add_argument("--output", help="New restore directory")
+    abk_p.add_argument("--work-dir", help="Encrypted working directory for local verification")
     abk_p.add_argument("--key", default=None, help="Specific R2 key to verify with 'backup verify'")
     abk_p.add_argument("--days", type=int, default=5, help="Retention window in days for 'backup prune' (default: 5)")
     aprune_p = app_sub.add_parser("prune", help="Enforce version retention lifecycle and prune old images")
@@ -2607,6 +2680,12 @@ Examples:
 
         enrollment = Enrollment(enrollment_identity, enroll, _lookup_known_host_keys)
         serve(args.port, demo, inventory, get_ssh_identity_opts, args.demo_nodes, enrollment=enrollment)
+        return
+
+    if sub in ("app", "apps") and args.app_action == "backup" and args.tier and args.action_or_app in (
+        "list", "ls", "verify", "check", "test", "restore",
+    ):
+        cmd_app_action({}, args)
         return
 
     allow_empty_cfg = (

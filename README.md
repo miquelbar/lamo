@@ -737,6 +737,133 @@ Transient Cloudflare R2 timeouts, rate limits, or network blips no longer leave 
 
 ---
 
+### F. Opt-in encrypted backup sets (v2)
+
+Bover can copy selected SQLite databases and directories from one or more
+LUKS2-backed binds. An app with a v2 `backup` block starts with scheduling
+disabled. Apps without the block continue to use their existing `auto_backup`
+setting. A v2 block takes precedence over that setting, including when disabled.
+Before converting an app that uses v1, record its previous schedule and verify
+the final v1 copy. To return to v1, disable the v2 schedule, remove the block
+and explicitly set `auto_backup` to the desired value.
+
+Update Bover with `./lamo node update`. Run configuration on the operator's
+workstation. The v2 configuration command installs `age` and `zstd` on the node
+if needed. Bover's vault can hold a default public recipient. An app can set
+`backup.age_recipient` to its own public X25519 recipient. That recipient
+takes precedence and Bover encrypts the data and manifest for it alone.
+
+```sh
+age-keygen -o backup-identity.txt
+./lamo app backup config --v2
+```
+
+Keep the private identity on encrypted operator storage with an offline
+recovery copy. Retain old identities until all backups encrypted for those
+recipients have expired. Configure the bucket separately. For an EU
+jurisdiction bucket, choose `eu` in the prompt. Set R2 Lifecycle expiration
+to 3 days for `intraday/` and 30 days for `daily/`. Older v1 keys retain their
+existing policy. For a separate bucket and retention policy, run
+`./lamo app backup config --v2 --destination archive` and set
+`"destination": "archive"` inside the app's `backup` block. Both tiers then
+use the named bucket and its own vault credentials. Recovery uses an access
+file for that bucket. Omitting `destination` uses the shared bucket.
+
+Add the following block to `app.json` on the node. Paths are relative to the
+encrypted bind identified by the container target. Ensure the `bover` account
+can read the sources and create private staging directories at the volume
+roots. Existing deployments commonly grant access via POSIX ACLs.
+
+```json
+{
+  "backup": {
+    "enabled": false,
+    "sources": [
+      {"target": "/data", "sqlite": ["main.sqlite"], "dirs": ["blobs"]}
+    ],
+    "intraday": {"enabled": true, "interval_minutes": 30, "include_dirs": false},
+    "daily": {"enabled": true, "time_utc": "03:00", "include_dirs": true}
+  }
+}
+```
+
+Run a manual copy and restore it before enabling systemd scheduling. A
+manual run leaves scheduling untouched. Disable stops future automatic
+runs and leaves uploaded copies available. Run `sudo bover backup reconcile`
+on the node after editing schedules of active apps directly in the manifest.
+
+```sh
+./lamo app backup run demo --tier daily
+./lamo app backup status demo
+./lamo app backup enable demo
+./lamo app backup disable demo
+```
+
+A copy is published when its encrypted manifest is uploaded. An interrupted
+run can leave partial objects until their Lifecycle expiration. The daily
+example includes attachments. The intraday example includes SQLite only.
+Each SQLite snapshot is consistent independently. Directories are copied as
+they are read. Applications that require consistency across files or databases
+need coordinated capture outside this flow. Estimate retained storage as
+compressed set size times copies per day times retention days for each tier.
+Intraday supports 15, 20 or 30 minutes. At 30 minutes with the suggested
+retention, expect about 144 intraday and 30 daily sets per app.
+
+For recovery after losing the node, keep a separate read-only R2 credential,
+the private identity and the application's rebuild configuration and secrets.
+On the workstation, install `age` and `zstd` and create an operator-owned
+mode-0600 JSON file with `endpoint_url`, `bucket`, `access_key` and `secret_key`.
+Use encrypted local storage for verification and restoration. The restore
+destination must be a new directory. Restored paths are grouped by their
+container bind target. Restore data while the app is stopped and apply its
+required ownership and permissions before starting it.
+
+```sh
+./lamo app backup list demo --tier daily --access-file r2-readonly.json
+./lamo app backup verify demo --tier daily --access-file r2-readonly.json \
+  --identity backup-identity.txt --work-dir ./encrypted-work
+./lamo app backup restore demo --tier daily --access-file r2-readonly.json \
+  --identity backup-identity.txt --output ./encrypted-work/recovered
+```
+
+Use `--key` to verify or restore a specific manifest from the listing. Existing
+`list` and `verify` commands without `--tier` continue to read v1 backups.
+
+#### Pilot checklist and troubleshooting
+
+1. Keep `backup.enabled` set to `false` while preparing the app. Record the
+   encrypted bind targets, which restore points need attachments, and the
+   applicable retention policy. The backup includes only the declared sources.
+   Keep the app manifest, deploy configuration, and secrets in separate
+   recovery storage.
+2. Take a manual copy of each planned tier and restore it from an operator
+   workstation. Test that the app can use the restored data. Record the
+   elapsed backup and restore times and monitor free space, memory, and WAL
+   growth. Bover sends each artifact with a single upload, so test the largest
+   expected database and directory archive before enabling the timers.
+3. Use `backup status` after enabling to confirm the next scheduled run.
+   If a scheduled copy fails, check the last error and inspect the
+   corresponding node service journal. Repeat verification after the first
+   successful scheduled copy. Use `backup disable` to pause scheduling.
+
+```sh
+# On the node, using a fictitious app name
+sudo journalctl -u bover-backup-v2-demo-intraday.service --since today
+sudo journalctl -u bover-backup-v2-demo-daily.service --since today
+```
+
+In the status output, a completed upload means Bover published the manifest.
+Use workstation verification to confirm the objects can be read, decrypted,
+and validated. If the bucket is unreachable or the LUKS2 bind is closed,
+check the named destination or volume status before retrying. If listing
+finds no manifest for an interrupted upload, use the previous completed copy.
+
+Run `make test` for the regression suite. On disposable Linux with
+`cryptsetup`, `age`, `zstd`, ext4 tools, and loop-device support, run
+`sudo bash tests/e2e-backup-luks.sh`. The latter test uses real LUKS2 and
+`age` with a simulated object store.
+
+
 ## 15.D. Application Security & Container CVE Auditor (`lamo app audit`)
 
 Containerized applications run isolated libraries and base images that standard host `apt upgrade` cannot patch. The built-in vulnerability auditor inspects active containers and git repositories:

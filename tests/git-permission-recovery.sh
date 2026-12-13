@@ -19,6 +19,7 @@ install -m 0755 scripts/bover-helper.sh /usr/local/bin/bover-helper
 install -m 0644 scripts/bover-cli.py /opt/apps/bover_cli.py
 install -m 0644 scripts/bover_build.py /opt/apps/bover_build.py
 install -m 0644 scripts/bover_volume.py /opt/apps/bover_volume.py
+install -m 0644 scripts/bover_backup.py /opt/apps/bover_backup.py
 printf '%s\n' 'bover ALL=(root) NOPASSWD: /usr/local/bin/bover-helper' > /etc/sudoers.d/bover-test
 chmod 0440 /etc/sudoers.d/bover-test
 

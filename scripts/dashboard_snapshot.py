@@ -143,3 +143,22 @@ def decode(output):
         "apps": apps, "domains": sorted({domain for app in apps for domain in app["domains"]}),
         "host_volumes": [volume(item) for item in items(volumes, 256)] if volumes is not None else None,
     }
+
+
+def error_report(output, detail):
+    data = record(document(output))
+    if "error" in data:
+        return {"error": label(data["error"])}
+    if detail:
+        return {
+            "available": [label(slot, 5) for slot in items(data["available"], 2)],
+            "lines": [{"time": label(line["time"], 40), "slot": label(line["slot"], 5),
+                       "detail": label(line["detail"], 400)} for line in items(data["lines"], 50)],
+        }
+    return {
+        "events": [{"id": label(event["id"], 24), "ts": number(event["ts"], MAX_TIMESTAMP),
+                    "status": number(event["status"], 599), "method": label(event["method"], 8),
+                    "route": label(event["route"], 180), "ms": number(event["ms"], 86400000)}
+                   for event in items(data["events"], 100)],
+        "partial": bool(data["partial"]),
+    }

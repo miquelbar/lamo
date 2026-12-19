@@ -41,12 +41,20 @@ class DashboardHTTPTests(unittest.TestCase):
             connection.close()
 
     def test_api_checks_access_before_collection(self):
-        paths = ("/api/status", "/api/fleet", "/api/crowdsec?node=fixture&window=24h")
+        paths = ("/api/errors?node=fixture&app=demo", "/api/status", "/api/fleet", "/api/crowdsec?node=fixture&window=24h")
         for path in paths:
             with self.subTest(path=path):
                 self.assertEqual(self.request("GET", path)[0], 401)
         self.assertEqual(self.request("POST", "/api/refresh", {"Origin": self.origin})[0], 401)
         self.assertEqual(self.collector.mock_calls, [])
+
+    def test_error_requests(self):
+        self.collector.http_errors.return_value = {"events": []}
+        for query in ("app=../demo", "app=demo&event=123", "app=demo%3B"):
+            self.assertEqual(self.request("GET", "/api/errors?node=fixture&" + query, self.auth)[0], 400)
+        self.collector.http_errors.assert_not_called()
+        self.assertEqual(self.request("GET", "/api/errors?node=fixture&app=demo", self.auth)[0], 200)
+        self.collector.http_errors.assert_called_once_with("fixture", "demo", "")
 
     def test_authorized_same_origin_requests(self):
         self.assertEqual(self.request("GET", "/api/fleet", self.auth)[0], 200)

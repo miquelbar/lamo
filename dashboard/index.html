@@ -47,7 +47,7 @@
       <div><p>Nodos conectados</p><strong id="kpi-nodes">—</strong><small id="hint-nodes">Acceso por SSH</small></div>
       <div><p>Apps detectadas</p><strong id="kpi-apps">—</strong><small id="hint-apps">Estado de contenedores</small></div>
       <div><p>Peticiones HTTP</p><strong id="kpi-http">—</strong><small id="hint-http">Últimas 24 h · Caddy</small></div>
-      <div><p>Errores 5xx</p><strong id="kpi-errors">—</strong><small id="hint-errors">Últimas 24 h · Caddy</small></div>
+      <div><p>Errores 5xx</p><strong><button id="kpi-errors" class="error-count" type="button" aria-label="Consultar errores 5xx de la flota" disabled>—</button></strong><small id="hint-errors">Últimas 24 h · Caddy</small></div>
       <div><p><a href="#crowdsec">Paquetes bloqueados</a></p><strong id="kpi-dropped">—</strong><small id="hint-dropped">Contador de CrowdSec</small></div>
       <div><p>Bloqueos SSH activos</p><strong id="kpi-ssh-bans">—</strong><small id="hint-ssh-bans">Fail2ban · Jail sshd</small></div>
     </section>
@@ -226,5 +226,15 @@
     </section>
     <footer>Histórico de Bover · Tráfico registrado por Caddy · Estado del host por SSH</footer>
   </main>
+  <dialog id="http-errors" aria-labelledby="errors-title">
+    <header class="panel-head">
+      <div><h2 id="errors-title">Errores 5xx</h2><p>Caddy · Últimas 24 h de la muestra</p></div>
+      <button type="button" id="errors-close" autofocus>Cerrar</button>
+    </header>
+    <div class="infra-detail">
+      <select id="errors-app" aria-label="Aplicación con errores"></select>
+      <div id="errors-list" aria-live="polite"></div>
+    </div>
+  </dialog>
 </body>
 </html>

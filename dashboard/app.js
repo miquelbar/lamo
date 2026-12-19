@@ -126,6 +126,7 @@ function summary(apps) {
   byId("hint-apps").textContent = observed ? `${healthy} saludables · ${observed}/${fleet.nodes.length} nodos` : "Esperando datos de apps";
   byId("kpi-http").textContent = traffic.length ? fmt(traffic.reduce((total, app) => total + app.traffic.requests, 0)) : "—";
   byId("kpi-errors").textContent = traffic.length ? fmt(errors) : "—";
+  byId("kpi-errors").disabled = !errors;
   byId("kpi-errors").classList.toggle("alert", errors > 0);
   const coverage = traffic.length && traffic.length !== apps.length ? ` · ${traffic.length}/${apps.length} apps` : "";
   byId("hint-http").textContent = traffic.length ? `Últimas 24 h${coverage}` : "Sin muestras de Caddy";
@@ -456,7 +457,9 @@ function fillApps(revealKey) {
       <span class="subline">${escape(app.node)}${app.domain ? " · " + escape(app.domain) : ""}</span></td>
       <td>${pill(app.status)}</td>
       ${metrics.map((_, metric) => `<td>${formatMetric(averages(app)[metric], metric)}</td>`).join("")}
-      <td>${fmt(traffic?.requests)}</td><td>${fmt(traffic?.client)}</td><td class="${traffic?.server ? "bad" : ""}">${fmt(traffic?.server)}</td>
+      <td>${fmt(traffic?.requests)}</td><td>${fmt(traffic?.client)}</td><td>${traffic?.server
+        ? `<button type="button" class="error-count bad" data-errors="${escape(key)}" aria-label="Ver ${fmt(traffic.server)} errores 5xx de ${escape(app.name)}">${fmt(traffic.server)}</button>`
+        : fmt(traffic?.server)}</td>
       <td>${dateLabel(app.deployed)}${app.attempt?.status === "FAILED" ? '<span class="subline bad">Último intento fallido</span>' : ""}</td>
       <td class="${app.audit?.critical && !auditStale(app) ? "warn" : ""}">${auditLabel(app)}</td></tr>
       <tr class="detail" id="${id}-detail" ${open ? "" : "hidden"}><td colspan="10">
@@ -827,4 +830,100 @@ setInterval(() => {
 }, 1250);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) fetchFleet();
+});
+
+const errorsDialog = byId("http-errors");
+const errorsApp = byId("errors-app");
+const errorsList = byId("errors-list");
+const errorTime = new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "medium" });
+let errorQuery;
+
+function openErrors(key) {
+  const apps = getApps().filter(app => app.traffic?.server).sort((a, b) => b.traffic.server - a.traffic.server);
+  errorsApp.replaceChildren(...apps.map(app =>
+    new Option(`${app.name} · ${app.node} (${fmt(app.traffic.server)})`, keyOf(app))));
+  if (key) errorsApp.value = key;
+  if (!errorsApp.value) return;
+  errorsDialog.showModal();
+  loadErrors();
+}
+
+async function queryErrors(target, event = "") {
+  const [node, app] = JSON.parse(errorsApp.value);
+  const params = new URLSearchParams({ node, app });
+  if (event) params.set("event", event);
+  const { signal } = errorQuery;
+  target.textContent = event ? "Consultando Docker…" : "Consultando Caddy…";
+  try {
+    const response = await panelFetch("/api/errors?" + params, { signal });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (signal.aborted) return;
+    if (!data.error) return data;
+    target.textContent = data.error;
+  } catch {
+    if (!signal.aborted) target.textContent = "No se pudo completar la consulta. Vuelve a intentarlo.";
+  }
+}
+
+async function loadErrors() {
+  errorQuery?.abort();
+  errorQuery = new AbortController();
+  const app = getApps().find(item => keyOf(item) === errorsApp.value);
+  if (!app?.traffic) {
+    errorsList.textContent = "La muestra ya no está disponible.";
+    return;
+  }
+  const data = await queryErrors(errorsList);
+  if (!data) return;
+  const groups = new Map();
+  for (const event of data.events) {
+    const key = `${event.status} ${event.method} ${event.route}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(event);
+  }
+  const stamp = ts => errorTime.format(new Date(ts * 1000));
+  const count = data.events.length === app.traffic.server
+    ? countLabel(data.events.length, "respuesta", "respuestas")
+    : `${fmt(data.events.length)} en los registros · ${fmt(app.traffic.server)} en la muestra`;
+  errorsList.innerHTML = `<p>${count} · Muestra del ${stamp(app.traffic.at)}</p>
+    ${data.partial ? '<p class="warn">Se muestran las 100 respuestas más recientes.</p>'
+      : data.events.length < app.traffic.server
+        ? '<p class="warn">Faltan registros de esta muestra en los archivos disponibles de Caddy.</p>' : ""}
+    ${data.events.length ? "<p>Abre una petición para consultar los diagnósticos de Docker cercanos en el tiempo.</p>" : ""}
+    ${[...groups.values()].map(events => {
+      const first = events[0];
+      return `<section class="error-group"><h3><span class="bad">${escape(first.status)}</span> ${escape(first.method)} ${escape(first.route)}
+        <small>× ${events.length}</small></h3>
+        ${events.map(event => `<details data-event="${escape(event.id)}">
+          <summary>${stamp(event.ts)} · ${fmt(event.ms)} ms</summary><div></div></details>`).join("")}</section>`;
+    }).join("")}`;
+}
+
+errorsList.addEventListener("toggle", async event => {
+  const row = event.target;
+  if (!row.open || !row.dataset.event || row.dataset.loaded) return;
+  row.dataset.loaded = "1";
+  const target = row.querySelector("div");
+  const data = await queryErrors(target, row.dataset.event);
+  if (!data) {
+    delete row.dataset.loaded;
+    return;
+  }
+  target.innerHTML = data.available.length
+    ? `<p>Docker · ${escape(data.available.join(", "))} · Margen de 5 s. La coincidencia temporal no confirma la causa.</p>
+       ${data.lines.map(line => `<p><code>${escape(line.time)} · ${escape(line.slot)} · ${escape(line.detail)}</code></p>`).join("")
+         || "<p>Sin diagnósticos reconocibles en las líneas disponibles.</p>"}`
+    : "<p>Sin registros de Docker accesibles para esta aplicación.</p>";
+}, true);
+byId("kpi-errors").addEventListener("click", () => openErrors());
+byId("app-rows").addEventListener("click", event => {
+  const button = event.target.closest("[data-errors]");
+  if (button) openErrors(button.dataset.errors);
+});
+errorsApp.addEventListener("change", loadErrors);
+byId("errors-close").addEventListener("click", () => errorsDialog.close());
+errorsDialog.addEventListener("close", () => {
+  errorQuery?.abort();
+  errorsList.replaceChildren();
 });

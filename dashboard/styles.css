@@ -297,3 +297,18 @@ footer { padding: 16px 0 21px; color: var(--dim); font-size: 12px }
 .operation-card details pre { margin-top: 10px; max-height: 18rem; overflow: auto }
 .operation-card summary { cursor: pointer; color: var(--muted) }
 .app-actions { display: inline-flex; margin: 5px 0 }
+
+.error-count { background: transparent; padding: 0 4px; min-height: 26px; border: 0; font: inherit }
+.error-count:enabled { color: var(--bad); text-decoration: underline; text-underline-offset: 3px }
+.error-count:disabled { opacity: 1; cursor: default; color: inherit }
+#http-errors { width: min(42rem, 94vw); max-height: 85vh; background: var(--panel); color: var(--text); padding: 0; border: 1px solid var(--line); border-radius: 12px }
+#http-errors::backdrop { background: #070d18b8 }
+#http-errors header { position: sticky; top: 0; background: var(--panel) }
+#errors-app { max-width: 100%; margin-bottom: 12px }
+.error-group { margin-top: 16px; background: var(--field); border-radius: 8px; padding: 12px }
+.error-group h3 { font: 600 14px/1.5 monospace; color: var(--text); margin: 0 0 6px }
+.error-group small { color: var(--muted); white-space: nowrap }
+.error-group details { border-top: 1px solid var(--line) }
+.error-group summary { padding: 9px 0; cursor: pointer; color: var(--blue); font-variant-numeric: tabular-nums }
+.error-group details div { padding: 3px 0 12px }
+.error-group code { color: var(--text) }

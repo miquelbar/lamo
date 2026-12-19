@@ -4,6 +4,7 @@ import json
 import math
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import threading
@@ -210,6 +211,7 @@ class Collector:
         self.probe = (ROOT / "scripts/dashboard_probe.py").read_text() if not demo else ""
         self.snapshot = {"demo": demo, "at": None, "nodes": [], "revision": 0}
         self.progress = (0, 0)
+        self.error_slots = threading.BoundedSemaphore(2)
         self.security_slots = threading.BoundedSemaphore(2)
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -267,6 +269,41 @@ class Collector:
         with self.lock:
             snapshot = {key: value for key, value in self.snapshot.items() if key != "nodes"} if status_only else self.snapshot
             return dict(snapshot, refreshing=self.busy or self.wake.is_set(), progress=self.progress)
+
+    def http_errors(self, name, app, event_id):
+        with self.lock:
+            nodes = self.snapshot["nodes"]
+        traffic = next((item["traffic"] for node in nodes if node["name"] == name
+                        for item in node["apps"] or [] if item["name"] == app), None)
+        if not traffic or not traffic["server"] or type(traffic["at"]) is not int:
+            return {"error": "Sin muestra reciente de errores para esta aplicación."}
+        at = traffic["at"]
+        if self.demo:
+            if event_id:
+                if int(event_id, 16) > 4102444800:
+                    return {"error": "Registro no disponible."}
+                return {"available": ["green"], "lines": [
+                    {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(event_id, 16))),
+                     "slot": "green", "detail": "TimeoutError · connection refused"}]}
+            return {"events": [
+                {"id": f"{at-i*30:024x}", "ts": at-i*30, "method": "GET" if i % 3 else "POST",
+                 "route": "/api/orders" if i % 3 else "/api/cart", "status": 502 if i % 3 else 500,
+                 "ms": 340 + i * 20} for i in range(1, traffic["server"] + 1)], "partial": False}
+        if not self.error_slots.acquire(blocking=False):
+            return {"error": "Hay otras consultas en curso. Inténtalo de nuevo en unos segundos."}
+        try:
+            config = self.inventory()[name]
+            command = dashboard_security.ssh_command(config, self.identity_options,
+                "sudo -n -u bover python3 -B - " + shlex.join([app, str(at), event_id]))
+            result = dashboard_security.run_ssh(command, timeout=18, limit=256 * 1024,
+                input_text=(ROOT / "scripts/dashboard_errors.py").read_text())
+            if not result.returncode:
+                return dashboard_snapshot.error_report(result.stdout, bool(event_id))
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            self.error_slots.release()
+        return {"error": "No se pudieron leer los registros. Comprueba SSH y los permisos de Bover."}
 
     def crowdsec_activity(self, name, window):
         with self.lock:
@@ -366,6 +403,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.server.collector.request_refresh(first_only=True)
             data = self.server.collector.payload(status_only=self.path == "/api/status")
             self.respond(200, "application/json", json.dumps(data, allow_nan=False).encode())
+        elif self.path.startswith("/api/errors?"):
+            query = parse_qs(urlsplit(self.path).query) if self.path.count("&") <= 2 else {}
+            name, app, event = (query.get(key, [""])[0] for key in ("node", "app", "event"))
+            if (not name or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", app) or ".." in app
+                    or (event and not re.fullmatch(r"[a-f0-9]{24}", event))):
+                self.send_error(400)
+                return
+            self.operation_response(200, self.server.collector.http_errors, name, app, event)
         elif self.path.startswith("/api/crowdsec?"):
             query = parse_qs(urlsplit(self.path).query, max_num_fields=4) if self.path.count("&") < 4 else {}
             name, window = query.get("node", [""])[0], query.get("window", [""])[0]

@@ -31,6 +31,83 @@ bover_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bover_mod)
 
 
+class TestHTTPDegradation(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.log = root / "gateway/logs/demo-access.log"
+        self.log.parent.mkdir(parents=True)
+        self.rotated = self.log.with_name("demo-access-2026-01-02T03-04-05.123-size.log.gz")
+        (root / "demo").mkdir()
+        (root / "demo/app.json").write_text('{"name":"demo","domain":"demo.example.net"}')
+        self.config = root / ".watchdog.json"
+        self.config.write_text('{"enabled":true}')
+        self.telegram = MagicMock(return_value=True)
+        patches = patch.multiple(bover_mod, APPS_DIR=root, GATEWAY_DIR=root / "gateway",
+                                 DB_PATH=root / "stats.db", send_telegram=self.telegram)
+        patches.start()
+        self.addCleanup(patches.stop)
+        bover_mod.init_db()
+
+    def entry(self, ts, status=503):
+        return json.dumps({"ts": ts, "status": status, "request": {"uri": "/private?key=secret"}}) + "\n"
+
+    def test_rotation_threshold_deduplication_and_recovery(self):
+        import gzip
+        with gzip.open(self.rotated, "wt") as stream:
+            stream.write(self.entry(730) + self.entry(790))
+        self.log.write_text(self.entry(801, 404) + self.entry(840, 200) + self.entry(1010))
+        bover_mod.sample_visits_metrics(1000)
+        self.telegram.assert_not_called()
+        # The third error occurs between samples. At 1120 only one is still in the last five minutes.
+        bover_mod.sample_visits_metrics(1120)
+        self.telegram.assert_called_once()
+        message = self.telegram.call_args.args[0]
+        self.assertIn("3 respuestas 5xx", message)
+        self.assertNotIn("secret", message)
+        with bover_mod.get_db() as db:
+            self.assertEqual(db.execute("SELECT requests_total,req_5xx FROM app_visits WHERE timestamp=1120").fetchone(), (5, 3))
+        bover_mod.init_db()
+        bover_mod.sample_visits_metrics(1240)
+        self.telegram.assert_called_once()
+        self.rotated.write_bytes(b"broken")
+        bover_mod.sample_visits_metrics(1360)
+        self.telegram.assert_called_once()
+        self.rotated.unlink()
+        bover_mod.sample_visits_metrics(1480)
+        bover_mod.sample_visits_metrics(1600)
+        self.assertEqual(self.telegram.call_count, 2)
+        self.assertIn("FIN DE DEGRADACIÓN", self.telegram.call_args.args[0])
+        self.log.write_text(self.entry(1610) * 3)
+        bover_mod.sample_visits_metrics(1720)
+        self.assertEqual(self.telegram.call_count, 3)
+
+    def test_opt_in_and_retry(self):
+        self.log.write_text(self.entry(990) * 3)
+        self.config.unlink()
+        bover_mod.sample_visits_metrics(1000)
+        self.telegram.assert_not_called()
+        self.config.write_text('{"enabled":true}')
+        self.telegram.side_effect = [False, True, False, True]
+        for now in (1001, 1121, 1241, 1361, 1481, 1601):
+            bover_mod.sample_visits_metrics(now)
+        self.assertEqual(self.telegram.call_count, 4)
+        messages = [call.args[0] for call in self.telegram.call_args_list]
+        self.assertEqual(messages[0], messages[1])
+        self.assertEqual(messages[2], messages[3])
+        self.assertIn("FIN DE DEGRADACIÓN", messages[3])
+
+    def test_independent_apps_and_no_historical_replay(self):
+        bover_mod.check_http_degradation("demo", [100, 120, 130], 1000)
+        self.telegram.assert_not_called()
+        for app in ("demo", "store"):
+            bover_mod.check_http_degradation(app, [1010, 1020, 1030], 1100)
+        self.assertEqual(self.telegram.call_count, 2)
+        bover_mod.check_http_degradation("store", [1350], 1400)
+        self.assertEqual(self.telegram.call_count, 2)
+
+
 class TestPortableManagedSecrets(unittest.TestCase):
     def test_backup_requires_a_hybrid_recipient_before_reading_the_secret(self):
         with patch.object(bover_mod, "decrypt_managed_secret") as decrypt:

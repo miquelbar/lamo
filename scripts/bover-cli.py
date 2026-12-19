@@ -3505,6 +3505,7 @@ def remove_app(name, keep_data=False, force=False):
         conn.execute("DELETE FROM cron_executions WHERE app = ?", (name,))
         conn.execute("DELETE FROM cron_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM watchdog_state WHERE app = ?", (name,))
+        conn.execute("DELETE FROM http_alert_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM app_audits WHERE app = ?", (name,))
         conn.execute("DELETE FROM backup_retries WHERE app = ?", (name,))
         conn.execute("DELETE FROM metrics WHERE container LIKE ?", (f"{name}-%",))
@@ -3813,6 +3814,14 @@ def init_db():
                 path TEXT PRIMARY KEY,
                 level INTEGER NOT NULL,
                 notified INTEGER NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS http_alert_state (
+                app TEXT PRIMARY KEY,
+                checked_at INTEGER NOT NULL,
+                alerted INTEGER NOT NULL DEFAULT 0
             )
         """)
 
@@ -5471,7 +5480,28 @@ def show_disk(target_app=None):
 # 5.C CADDY VISITS & HTTP TRAFFIC ANALYTICS
 # ==============================================================================
 
-def parse_caddy_access_log(log_path, since_ts=0):
+def caddy_log_files(path, since):
+    """Include Caddy's retained rotations, oldest first. Ignore unrelated files and symlinks."""
+    rotated = {}
+    pattern = re.compile(re.escape(path.stem) + r"-\d{4}-\d\d-\d\dT[0-9.-]+(?:-size|-time)?\.log(?:\.gz)?")
+    for candidate in path.parent.glob(path.stem + "-*.log*"):
+        if (pattern.fullmatch(candidate.name) and not candidate.is_symlink()
+                and candidate.is_file() and candidate.stat().st_mtime >= since):
+            # During compression both names can be visible. Prefer the completed plain file.
+            key = candidate.name.removesuffix(".gz")
+            if key not in rotated or candidate.suffix == ".log":
+                rotated[key] = candidate
+    return [rotated[key] for key in sorted(rotated)] + [path]
+
+
+def caddy_lines(log_path, since, rotations):
+    for source in caddy_log_files(log_path, since) if rotations else [log_path]:
+        opener = gzip.open if source.suffix == ".gz" else open
+        with opener(source, "rt", encoding="utf-8", errors="ignore") as stream:
+            yield from stream
+
+
+def parse_caddy_access_log(log_path, since_ts=0, *, sample_at=None, errors=None):
     """Parse a Caddy JSON access log file and aggregate traffic statistics."""
     if not log_path.exists():
         return None
@@ -5484,45 +5514,40 @@ def parse_caddy_access_log(log_path, since_ts=0):
     top_paths = {}
 
     try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line or not line.startswith("{"):
-                    continue
-                try:
-                    entry = json.loads(line)
-                except Exception:
-                    continue
-
-                ts = entry.get("ts", 0)
-                if ts < since_ts:
-                    continue
-
-                total_reqs += 1
-                status = entry.get("status", 200)
-                if 200 <= status < 300:
-                    status_counts["2xx"] += 1
-                elif 300 <= status < 400:
-                    status_counts["3xx"] += 1
-                elif 400 <= status < 500:
-                    status_counts["4xx"] += 1
-                elif status >= 500:
-                    status_counts["5xx"] += 1
-
-                req = entry.get("request", {})
-                ip = req.get("remote_ip", "").split(":")[0]
-                if ip:
-                    unique_ips.add(ip)
-
-                method = req.get("method", "GET")
-                methods[method] = methods.get(method, 0) + 1
-
-                uri = req.get("uri", "/")
-                path = uri.split("?")[0]
-                top_paths[path] = top_paths.get(path, 0) + 1
-
-                size = entry.get("size", 0) or entry.get("bytes_read", 0) or 0
-                bytes_sent += size
+        for line in caddy_lines(log_path, since_ts, sample_at is not None):
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            ts = entry.get("ts", 0)
+            if ts < since_ts or (sample_at is not None and ts > sample_at):
+                continue
+            total_reqs += 1
+            status = entry.get("status", 200)
+            if 200 <= status < 300:
+                status_counts["2xx"] += 1
+            elif 300 <= status < 400:
+                status_counts["3xx"] += 1
+            elif 400 <= status < 500:
+                status_counts["4xx"] += 1
+            elif 500 <= status < 600:
+                status_counts["5xx"] += 1
+                if errors is not None and ts > sample_at - 900:
+                    errors.append(ts)
+            req = entry.get("request", {})
+            ip = req.get("remote_ip", "").split(":")[0]
+            if ip:
+                unique_ips.add(ip)
+            method = req.get("method", "GET")
+            methods[method] = methods.get(method, 0) + 1
+            uri = req.get("uri", "/")
+            path = uri.split("?")[0]
+            top_paths[path] = top_paths.get(path, 0) + 1
+            size = entry.get("size", 0) or entry.get("bytes_read", 0) or 0
+            bytes_sent += size
     except Exception:
         return None
 
@@ -5536,17 +5561,64 @@ def parse_caddy_access_log(log_path, since_ts=0):
     }
 
 
+def check_http_degradation(app, timestamps, now):
+    """Evaluate rolling five-minute windows, including bursts between sampler ticks."""
+    with os.fdopen(_open_lock_nofollow(APPS_DIR / ".http-alerts.lock"), "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with get_db() as conn:
+            row = conn.execute("SELECT checked_at, alerted FROM http_alert_state WHERE app = ?", (app,)).fetchone()
+            checked, alerted = row or (now - 300, 0)
+            if checked >= now:
+                return
+            # Revisit the previous tick's overlap without replaying old outages after a restart.
+            errors = sorted(ts for ts in timestamps if max(checked - 300, now - 900) < ts <= now)
+            current = sum(ts > now - 300 for ts in errors)
+            peak = current
+            left = 0
+            for right, ts in enumerate(errors):
+                while ts - errors[left] >= 300:
+                    left += 1
+                if ts > checked and ts > now - 300:
+                    peak = max(peak, right - left + 1)
+
+            identity = (f"🖥️ Nodo <code>{html.escape(socket.gethostname())}</code>\n"
+                        f"📦 App <code>{html.escape(app)}</code>")
+            if not alerted and peak >= 3:
+                message = (f"🟠 <b>ES BOVER · DEGRADACIÓN HTTP</b>\n{identity}\n"
+                           f"{peak} respuestas 5xx en 5 minutos. Revisa el contador 5xx en Lamo.")
+                if not send_telegram(message):
+                    return
+                alerted = 1
+            elif alerted and not current:
+                message = (f"🟢 <b>ES BOVER · FIN DE DEGRADACIÓN HTTP</b>\n{identity}\n"
+                           "Caddy no ha registrado respuestas 5xx en los últimos 5 minutos.")
+                if not send_telegram(message):
+                    return
+                alerted = 0
+            conn.execute("INSERT OR REPLACE INTO http_alert_state (app, checked_at, alerted) VALUES (?, ?, ?)",
+                         (app, now, alerted))
+
+
 def sample_visits_metrics(now):
     """Sample visits from Caddy access logs into SQLite."""
     logs_dir = GATEWAY_DIR / "logs"
     if not logs_dir.exists():
         return
 
+    monitored = {name for name, _, _ in iter_valid_app_configs()} if load_watchdog_config()["enabled"] else set()
     rows = []
     for log_file in logs_dir.glob("*-access.log"):
-        app_name = log_file.name.replace("-access.log", "")
-        res = parse_caddy_access_log(log_file, since_ts=now - 86400)
+        if log_file.is_symlink() or not log_file.is_file():
+            continue
+        app_name = log_file.name[:-len("-access.log")]
+        errors = []
+        res = parse_caddy_access_log(log_file, since_ts=now - 86400, sample_at=now, errors=errors)
         if res:
+            if app_name in monitored:
+                try:
+                    check_http_degradation(app_name, errors, now)
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"[HTTP] Could not update alerts for {app_name}: {exc}", file=sys.stderr)
             rows.append((
                 now,
                 app_name,

@@ -135,7 +135,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
         <section id="dashboard" class="shell dashboard-section" aria-labelledby="dashboard-heading">
             <div class="section-intro">
                 <h2 id="dashboard-heading">Deploy and operate from your workstation</h2>
-                <p>Register a node with guided SSH verification, connect a GitHub repository, and follow each deployment check through to the verified HTTPS URL. The local dashboard also shows node health, app resources, Caddy traffic, and CrowdSec activity. Start it with <code>python3 lamo dashboard</code>.</p>
+                <p>Register a node with guided SSH verification, connect a GitHub repository, and follow each deployment check through to the verified HTTPS URL. The local dashboard also shows node health, app resources, Caddy traffic, and CrowdSec activity. Select a 5xx count to see affected routes and request times, then expand a request to check for nearby Docker errors. Start it with <code>python3 lamo dashboard</code>.</p>
             </div>
 
             <div class="terminal dashboard-preview">
@@ -299,7 +299,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                 </div>
                 <div>
                     <h3>App isolation</h3>
-                    <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. Bover runs security scans and can send node alerts to Telegram.</p>
+                    <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. With uptime monitoring enabled, Bover alerts Telegram when an app logs three 5xx responses in five minutes, even if its health check passes. A recovery follows five minutes without another 5xx.</p>
                 </div>
                 <div>
                     <h3>Encrypted storage and backups</h3>

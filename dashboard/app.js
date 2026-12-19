@@ -169,6 +169,7 @@ function incidents(apps) {
     const link = "#" + target("app", keyOf(app));
     const flags = [];
     if (["down", "warning", "unknown"].includes(app.status)) flags.push(statuses[app.status][0]);
+    if (hasOperatorBlock(app)) flags.push("Posible bloqueo de operadores en España");
     if (app.traffic?.server) flags.push(`${fmt(app.traffic.server)} errores 5xx en 24 h`);
     const failed = app.attempt?.status === "FAILED";
     if (failed) flags.push("Falló el último despliegue");
@@ -422,6 +423,22 @@ function auditTable(audit) {
       `<p>${fmt(rows.length)} de ${fmt(audit.critical + audit.high)} hallazgos de la última auditoría.</p>` : ""}`;
 }
 
+function hasOperatorBlock(app) {
+  return app.operators?.domains.some(row => row.blocked > 0);
+}
+
+function operatorDetail(report) {
+  if (!report || (!report.domains.length && report.complete)) return "";
+  const domains = report.domains.map(row => {
+    const status = row.blocked
+      ? `<span class="warn">${fmt(row.blocked)} de ${fmt(row.total)} IP en listas · ${row.operators.map(escape).join(", ")}</span>`
+      : report.complete ? "Sin coincidencias" : "Sin datos completos";
+    return `<p>${escape(row.domain)} · ${status}</p>`;
+  }).join("");
+  return `<p><strong>Cloudflare · Operadores en España</strong> · ${dateLabel(report.at)} · Fuente: hayahora.futbol</p>
+    ${domains}${report.complete ? "" : '<p class="warn">Faltan datos recientes de DNS o de operadores.</p>'}`;
+}
+
 function fillApps(revealKey) {
   const focused = document.activeElement?.dataset.app;
   const search = byId("search").value.trim().toLocaleLowerCase("es");
@@ -455,7 +472,7 @@ function fillApps(revealKey) {
     const traffic = app.traffic;
     return `<tr id="${id}"><td><button class="app-choice" type="button" data-app="${escape(key)}" aria-expanded="${open}" aria-controls="${id}-detail">${escape(app.name)}</button>
       <span class="subline">${escape(app.node)}${app.domain ? " · " + escape(app.domain) : ""}</span></td>
-      <td>${pill(app.status)}</td>
+      <td>${pill(app.status)}${hasOperatorBlock(app) ? '<span class="subline warn">Posible bloqueo de operadores</span>' : ""}</td>
       ${metrics.map((_, metric) => `<td>${formatMetric(averages(app)[metric], metric)}</td>`).join("")}
       <td>${fmt(traffic?.requests)}</td><td>${fmt(traffic?.client)}</td><td>${traffic?.server
         ? `<button type="button" class="error-count bad" data-errors="${escape(key)}" aria-label="Ver ${fmt(traffic.server)} errores 5xx de ${escape(app.name)}">${fmt(traffic.server)}</button>`
@@ -465,6 +482,7 @@ function fillApps(revealKey) {
       <tr class="detail" id="${id}-detail" ${open ? "" : "hidden"}><td colspan="10">
         <p><strong>Contenedor</strong> · ${escape(app.container)}${app.slot ? " · Slot " + escape(app.slot) : ""}</p>
         <p><strong>Dominios</strong> · ${app.domains.map(escape).join(", ") || "Sin dominios"}</p>
+        ${operatorDetail(app.operators)}
         <p><strong>Despliegue activo</strong> · ${dateLabel(app.deployed)}${app.commit ? " · " + escape(String(app.commit).slice(0, 12)) : ""}</p>
         ${app.attempt ? `<p><strong>Último intento</strong> · ${escape(deployLabel(app.attempt.status))} · ${dateLabel(app.attempt.finished ?? app.attempt.started)}
           ${Number.isFinite(app.attempt.duration) ? " · " + numbers.format(app.attempt.duration) + " s" : ""}</p>` : ""}

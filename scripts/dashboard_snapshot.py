@@ -95,6 +95,18 @@ def application(value):
     name = label(row.get("name"), 64)
     if not name:
         raise ValueError("Missing application name")
+    operators = row.get("operators")
+    if operators is not None:
+        report = record(operators)
+        operators = {
+            "at": number(report.get("at"), MAX_TIMESTAMP), "complete": report.get("complete") is True,
+            "domains": [
+                {"domain": label(item.get("domain")), "total": number(item.get("total")),
+                 "blocked": number(item.get("blocked")),
+                 "operators": [label(isp, 32) for isp in items(item.get("operators"), 10)]}
+                for item in map(record, items(report.get("domains"), 128))
+            ],
+        }
     traffic = row.get("traffic")
     attempt = row.get("attempt")
     if traffic is not None:
@@ -110,7 +122,7 @@ def application(value):
             **{key: number(attempt.get(key), MAX_TIMESTAMP) for key in ("started", "finished")},
         }
     return {
-        "name": name, "domain": label(row.get("domain")) or "",
+        "name": name, "domain": label(row.get("domain")) or "", "operators": operators,
         "domains": [domain for item in items(row.get("domains"), 128) if (domain := label(item))],
         "slot": label(row.get("slot"), 20), "container": label(row.get("container")),
         "status": state(row.get("status")), "history": history(row.get("history")),

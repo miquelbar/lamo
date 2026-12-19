@@ -299,7 +299,7 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                 </div>
                 <div>
                     <h3>App isolation</h3>
-                    <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. With uptime monitoring enabled, Bover alerts Telegram when an app logs three 5xx responses in five minutes, even if its health check passes. A recovery follows five minutes without another 5xx.</p>
+                    <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. With uptime monitoring enabled, Bover alerts Telegram when an app logs three 5xx responses in five minutes, even if its health check passes. A recovery follows five minutes without another 5xx. For domains behind Cloudflare, Bover also checks for possible Spanish ISP blocks using public lists from <a href="https://hayahora.futbol/">¿Hay ahora fútbol?</a>.</p>
                 </div>
                 <div>
                     <h3>Encrypted storage and backups</h3>

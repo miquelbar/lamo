@@ -185,6 +185,19 @@ def traffic_snapshot(db, name, now):
     return {"requests": row[0], "client": row[1], "server": row[2], "at": row[3]} if row else None
 
 
+def operator_snapshot(db, name, now):
+    if db is None:
+        return None
+    try:
+        row = db.execute("SELECT checked_at, complete, details FROM operator_state WHERE app=?", (name,)).fetchone()
+        if row:
+            recent = now - 360 <= row[0] <= now
+            return {"at": row[0], "complete": recent and bool(row[1]),
+                    "domains": json.loads(row[2]) if recent else []}
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+
+
 def app_records(db, name):
     if db is None:
         return None, None
@@ -257,6 +270,7 @@ def collect_apps(bover, containers, docker_available, db, now, mounted):
             "name": name, "domain": domain if isinstance(domain, str) else "", "domains": sorted(set(domains)),
             "slot": slot, "container": container, "status": container_status(containers.get(container), docker_available),
             "volumes": volumes, "traffic": traffic_snapshot(db, name, now), "history": resource_history(db, name, now),
+            "operators": operator_snapshot(db, name, now),
             "deployed": deployed_at, "commit": state.get("commit"), "attempt": attempt, "audit": audit,
             "rollback": isinstance(state.get("previous"), dict),
         })

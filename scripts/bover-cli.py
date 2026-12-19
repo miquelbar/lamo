@@ -3506,6 +3506,7 @@ def remove_app(name, keep_data=False, force=False):
         conn.execute("DELETE FROM cron_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM watchdog_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM http_alert_state WHERE app = ?", (name,))
+        conn.execute("DELETE FROM operator_state WHERE app = ?", (name,))
         conn.execute("DELETE FROM app_audits WHERE app = ?", (name,))
         conn.execute("DELETE FROM backup_retries WHERE app = ?", (name,))
         conn.execute("DELETE FROM metrics WHERE container LIKE ?", (f"{name}-%",))
@@ -3822,6 +3823,18 @@ def init_db():
                 app TEXT PRIMARY KEY,
                 checked_at INTEGER NOT NULL,
                 alerted INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS operator_state (
+                app TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, alerted INTEGER NOT NULL,
+                complete INTEGER NOT NULL, details TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cf_range_cache (
+                id INTEGER PRIMARY KEY, updated INTEGER NOT NULL, ranges TEXT NOT NULL
             )
         """)
 
@@ -4245,6 +4258,133 @@ def format_bytes(b):
         return f"{b / (1024*1024*1024):.2f} GB"
 
 
+# The provider receives only fixed public list requests. Match DNS answers locally.
+OPERATORS = {"movistar": "Movistar", "orange": "Orange", "vodafone": "Vodafone",
+             "digi": "Digi", "masmovil": "MásMóvil"}
+
+
+def public_list(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Bover/1.0"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        body = response.read(262145)
+        if response.status != 200 or len(body) > 262144:
+            raise ValueError("Invalid list response")
+        return body.decode("ascii"), response.headers
+
+
+def cloudflare_ranges(now):
+    with get_db() as db:
+        row = db.execute("SELECT updated, ranges FROM cf_range_cache WHERE id=1").fetchone()
+    if row and now - 86400 < row[0] <= now:
+        return [ipaddress.ip_network(value) for value in json.loads(row[1])]
+    try:
+        body, _ = public_list("https://api.cloudflare.com/client/v4/ips")
+        result = json.loads(body)["result"]
+        networks = []
+        for version in (4, 6):
+            group = [ipaddress.ip_network(value) for value in result[f"ipv{version}_cidrs"]]
+            if not group or any(net.version != version or not net.is_global or net.prefixlen < 8 for net in group):
+                raise ValueError("Invalid Cloudflare ranges")
+            networks.extend(group)
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+        if row and now - 604800 < row[0] <= now:
+            return [ipaddress.ip_network(value) for value in json.loads(row[1])]
+        return []
+    with get_db() as db:
+        db.execute("INSERT OR REPLACE INTO cf_range_cache VALUES (1, ?, ?)", (now, json.dumps(list(map(str, networks)))))
+    return networks
+
+
+def operator_ips(key, now):
+    from email.utils import parsedate_to_datetime
+    try:
+        body, headers = public_list(f"https://hayahora.futbol/estado/blocked-{key}.txt")
+        modified = parsedate_to_datetime(headers["Last-Modified"]).timestamp()
+        if not -120 <= now - modified <= 600:
+            return None
+        return {ipaddress.ip_address(line.strip()) for line in body.splitlines() if line.strip()}
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, http.client.HTTPException):
+        return None
+
+
+def monitored_domains(config):
+    aliases = config.get("redirects") or config.get("redirect") or []
+    if isinstance(aliases, str):
+        aliases = aliases.split(",")
+    values = [config.get("domain"), *(aliases if isinstance(aliases, list) else [])]
+    return sorted({v.strip().lower() for v in values if isinstance(v, str) and _FQDN_RE.fullmatch(v.strip())})
+
+
+def resolve_cloudflare(domain, networks):
+    try:
+        answers = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+        ips = {ipaddress.ip_address(answer[4][0]) for answer in answers}
+    except (OSError, ValueError):
+        return None
+    if not ips or not networks:
+        return None
+    return {ip for ip in ips if any(ip in net for net in networks)}
+
+
+def record_operator_status(app, details, complete, now):
+    affected = [row for row in details if row["blocked"]]
+    with get_db() as db:
+        previous = db.execute("SELECT checked_at, alerted FROM operator_state WHERE app=?", (app,)).fetchone()
+        if previous and previous[0] >= now:
+            return
+        alerted = bool(previous and previous[1])
+        identity = f"📦 <code>{html.escape(app)}</code> · <code>{html.escape(socket.gethostname())}</code>"
+        if affected and not alerted:
+            lines = [f"{item['domain']} · {item['blocked']}/{item['total']} IP · {', '.join(item['operators'])}"
+                     for item in affected]
+            message = (f"🔴 <b>ES BOVER · POSIBLE BLOQUEO DE OPERADORES</b>\n{identity}\n"
+                       + html.escape("\n".join(lines)[:3000])
+                       + "\nIP de Cloudflare observadas en hayahora.futbol. Posible afectación parcial en España.")
+            alerted = send_telegram(message)
+        elif not affected and complete and alerted:
+            message = (f"🟢 <b>ES BOVER · FIN DEL AVISO DE OPERADORES</b>\n{identity}\n"
+                       "Las IP actuales ya no coinciden con los bloqueos observados.")
+            alerted = not send_telegram(message)
+        db.execute("INSERT OR REPLACE INTO operator_state VALUES (?, ?, ?, ?, ?)",
+                   (app, now, int(alerted), int(complete), json.dumps(details)))
+
+
+def sample_operator_blocks(now):
+    from concurrent.futures import ThreadPoolExecutor
+    if not load_watchdog_config()["enabled"]:
+        return
+    apps = {name: monitored_domains(cfg) for name, _, cfg in iter_valid_app_configs()}
+    domains = sorted({domain for names in apps.values() for domain in names})
+    if not domains:
+        return
+    with os.fdopen(_open_lock_nofollow(APPS_DIR / ".operator-alerts.lock"), "r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        networks = cloudflare_ranges(now)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = dict(zip(domains, pool.map(lambda domain: resolve_cloudflare(domain, networks), domains)))
+            feeds = {}
+            if any(resolved.values()):
+                feeds = dict(zip(OPERATORS, pool.map(lambda key: operator_ips(key, now), OPERATORS)))
+        for app, names in apps.items():
+            details = []
+            complete = bool(names)
+            for domain in names:
+                ips = resolved[domain]
+                if ips is None:
+                    complete = False
+                    continue
+                if not ips:
+                    continue
+                matches = {OPERATORS[key]: ips & addresses for key, addresses in feeds.items() if addresses is not None}
+                complete &= len(matches) == len(OPERATORS)
+                details.append({"domain": domain, "total": len(ips), "blocked": len(set().union(*matches.values())),
+                                "operators": [key for key, hits in matches.items() if hits]})
+            record_operator_status(app, details, complete, now)
+
+
 def sample_metrics():
     """Take a point-in-time sample from docker stats and persist to SQLite."""
     init_db()
@@ -4298,6 +4438,10 @@ def sample_metrics():
     refresh_docker_cache()
     sample_disk_metrics(now)
     sample_visits_metrics(now)
+    try:
+        sample_operator_blocks(int(time.time()))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"[Operators] Could not update operator monitoring: {type(exc).__name__}", file=sys.stderr)
 
 
 def _inspect_container_fast(container_name: str) -> Optional[Dict[str, str]]:

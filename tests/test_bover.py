@@ -31,6 +31,76 @@ bover_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bover_mod)
 
 
+class TestOperatorMonitoring(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.telegram = MagicMock(return_value=True)
+        self.config = {"domain": "demo.example.net", "redirects": "www.example.net, DEMO.example.net"}
+        self.feed = MagicMock(return_value={bover_mod.ipaddress.ip_address("192.0.2.1")})
+        self.resolve = MagicMock(return_value=[(None, None, None, None, ("192.0.2.1", 443))])
+        patches = patch.multiple(bover_mod, APPS_DIR=root, DB_PATH=root / "stats.db",
+                                 send_telegram=self.telegram, operator_ips=self.feed,
+                                 iter_valid_app_configs=lambda: [("demo", None, self.config)],
+                                 cloudflare_ranges=lambda now: [bover_mod.ipaddress.ip_network("192.0.2.0/24")])
+        patches.start()
+        self.addCleanup(patches.stop)
+        dns = patch.object(bover_mod.socket, "getaddrinfo", self.resolve)
+        dns.start()
+        self.addCleanup(dns.stop)
+        bover_mod.init_db()
+        (root / ".watchdog.json").write_text('{"enabled":true}')
+
+    def test_only_proxy_addresses_trigger_feed_fetch(self):
+        self.resolve.return_value = [(None, None, None, None, ("198.51.100.1", 443))]
+        self.config["cloudflare_proxy_cidrs"] = ["192.0.2.0/24"]
+        bover_mod.sample_operator_blocks(1000)
+        self.feed.assert_not_called()
+        self.telegram.assert_not_called()
+        bover_mod._get_watchdog_config_path().unlink()
+        self.resolve.reset_mock()
+        bover_mod.sample_operator_blocks(1120)
+        self.resolve.assert_not_called()
+
+    def test_combined_alert_partial_data_recovery_and_retry(self):
+        self.telegram.side_effect = [False, True, False, True]
+        bover_mod.sample_operator_blocks(1000)
+        self.assertEqual(self.feed.call_count, 5)
+        bover_mod.sample_operator_blocks(1120)
+        bover_mod.sample_operator_blocks(1240)
+        self.assertEqual(self.telegram.call_count, 2)
+        message = self.telegram.call_args.args[0]
+        self.assertIn("www.example.net", message)
+        self.assertEqual(message.count("demo.example.net"), 1)
+        self.assertIn("Movistar", message)
+        self.assertNotIn("192.0.2.1", message)
+        self.feed.side_effect = lambda key, now: None if key == "digi" else set()
+        bover_mod.sample_operator_blocks(1360)
+        self.resolve.side_effect = OSError()
+        bover_mod.sample_operator_blocks(1480)
+        self.assertEqual(self.telegram.call_count, 2)
+        self.resolve.side_effect = None
+        self.feed.side_effect = lambda key, now: set()
+        for stamp in (1600, 1720, 1840):
+            bover_mod.sample_operator_blocks(stamp)
+        self.assertEqual(self.telegram.call_count, 4)
+        self.assertIn("FIN DEL AVISO", self.telegram.call_args.args[0])
+
+
+class TestOperatorFeeds(unittest.TestCase):
+    def test_stale_malformed_and_empty_lists(self):
+        headers = {"Last-Modified": "Thu, 01 Jan 1970 00:16:40 GMT"}
+        with patch.object(bover_mod, "public_list", return_value=("192.0.2.1\n", headers)) as fetch:
+            self.assertEqual(len(bover_mod.operator_ips("digi", 1100)), 1)
+            fetch.assert_called_once_with("https://hayahora.futbol/estado/blocked-digi.txt")
+            self.assertIsNone(bover_mod.operator_ips("digi", 1800))
+            fetch.return_value = ("invalid", headers)
+            self.assertIsNone(bover_mod.operator_ips("digi", 1100))
+            fetch.return_value = ("", headers)
+            self.assertEqual(bover_mod.operator_ips("digi", 1100), set())
+
+
 class TestHTTPDegradation(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

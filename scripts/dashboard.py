@@ -164,6 +164,9 @@ def demo_nodes(size=None):
                 "container": f"{app}-" + ("green" if offset % 2 else "blue"),
                 "status": "warning" if rank == 1 and index % 12 == 0 else "healthy",
                 "history": history,
+                "operators": {"at": now, "complete": True, "domains": [
+                    {"domain": domain, "total": 2, "blocked": 1, "operators": ["Digi", "Orange"]}
+                ]} if rank == 1 and index % 12 == 0 else None,
                 "traffic": {"requests": 48740 // (rank + 1), "client": 135 // (rank + 1),
                             "server": 49 if rank == 1 and index % 12 == 0 else 0, "at": now},
                 "volumes": [{"source": f"/opt/apps/{app}/data", "mapper": f"{app}-data", "ready": True, "declared": True}]

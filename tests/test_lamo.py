@@ -546,6 +546,16 @@ class TestLamoArgparse(unittest.TestCase):
             lamo_mod.main()
             mock_ssh.assert_called_once_with(base_cfg, "sudo -u bover bover audit testapp")
 
+    def test_node_maintenance_routing(self):
+        with patch("sys.argv", ["lamo", "node", "maintenance", "demo", "--json"]), \
+             patch.object(lamo_mod, "load_base_config", return_value={}), \
+             patch.object(lamo_mod, "get_nodes_registry", return_value={}), \
+             patch.object(lamo_mod, "resolve_active_node", return_value=({}, {})) as resolve, \
+             patch.object(lamo_mod, "run_ssh", return_value=0) as ssh, self.assertRaises(SystemExit):
+            lamo_mod.main()
+        resolve.assert_called_once_with({}, "demo")
+        ssh.assert_called_once_with({}, "sudo -u bover bover system history --json")
+
     def test_node_stats_and_apps_routing(self):
         base_cfg = {
             "SERVER_IP": "127.0.0.1",

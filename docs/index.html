@@ -302,6 +302,11 @@ step-crowdsec   12-setup-crowdsec.sh        <span class="t-ok">COMPLETED</span>
                     <p>Each app runs under its own Linux user with resource limits and a read-only deploy key. With uptime monitoring enabled, Bover alerts Telegram when an app logs three 5xx responses in five minutes, even if its health check passes. A recovery follows five minutes without another 5xx. For domains behind Cloudflare, Bover also checks for possible Spanish ISP blocks using public lists from <a href="https://hayahora.futbol/">¿Hay ahora fútbol?</a>.</p>
                 </div>
                 <div>
+                    <h3>Node maintenance</h3>
+                    <p>Open Mantenimiento to check pending security updates, reboot status and the latest kernel. Search recent package changes by name or version and filter by event. Bover reports changes, failed daily upgrades and recoveries through Telegram even when the dashboard is closed.</p>
+                    <a class="security-link" href="https://github.com/miquelbar/lamo#node-maintenance">Check maintenance history</a>
+                </div>
+                <div>
                     <h3>Encrypted storage and backups</h3>
                     <p>LUKS2 volumes unlock at boot and can grow online with ext4. Bover warns when storage runs low. Its opt-in backup schedules encrypt SQLite and files from LUKS2 volumes before uploading to R2, with verification and restore from the workstation.</p>
                     <p class="security-links">

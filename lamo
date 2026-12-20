@@ -1386,6 +1386,7 @@ def cmd_update_node(cfg):
             str(BASE_DIR / "scripts" / "bover-cli.py"),
             str(BASE_DIR / "scripts" / "bover_build.py"),
             str(BASE_DIR / "scripts" / "bover_volume.py"),
+            str(BASE_DIR / "scripts" / "bover_maintenance.py"),
             str(BASE_DIR / "scripts" / "bover_backup.py"),
             str(BASE_DIR / "scripts" / "mount-boot-volume.sh"),
             str(BASE_DIR / "templates" / "systemd" / "bover-boot-volume@.service"),
@@ -1399,6 +1400,7 @@ def cmd_update_node(cfg):
             "sudo mkdir -p /usr/local/lib/bover && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_build.py')} /usr/local/lib/bover/bover_build.py && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_volume.py')} /usr/local/lib/bover/bover_volume.py && "
+            f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_maintenance.py')} /usr/local/lib/bover/bover_maintenance.py && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover_backup.py')} /usr/local/lib/bover/bover_backup.py && "
             f"sudo install -D -m 0755 {shlex.quote(stage_dir + '/mount-boot-volume.sh')} /usr/local/libexec/bover-mount-boot-volume && "
             f"sudo install -m 0644 {shlex.quote(stage_dir + '/bover-boot-volume@.service')} /etc/systemd/system/ && "
@@ -1427,13 +1429,13 @@ def cmd_update_node(cfg):
                 f"sudo cp -- {helper_staged} /usr/local/bin/bover-helper && "
                 "sudo chmod 755 /usr/local/bin/bover-helper && "
                 "sudo chown root:root /usr/local/bin/bover-helper && "
-                "(sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true) && "
+                "sudo /usr/local/bin/bover systemd >/dev/null && "
                 "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
             )
         else:
             remote_install = (
                 wrapper_cmd +
-                "(sudo /usr/local/bin/bover systemd >/dev/null 2>&1 || true) && "
+                "sudo /usr/local/bin/bover systemd >/dev/null && "
                 "sudo rm -f /usr/local/bin/pages /usr/local/bin/lamo /usr/local/bin/appctl"
             )
         run_ssh(cfg, remote_install)
@@ -1846,6 +1848,9 @@ def cmd_node_action(base_cfg, args):
     elif action == "status":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_name", None) or getattr(args, "target_node", None))
         cmd_status(cfg)
+    elif action == "maintenance":
+        cfg, _ = resolve_active_node(base_cfg, args.target_name or args.target_node)
+        sys.exit(run_ssh(cfg, "sudo -u bover bover system history" + (" --json" if args.json else "")))
     elif action == "stats":
         cfg, _ = resolve_active_node(base_cfg, getattr(args, "target_name", None) or getattr(args, "target_node", None))
         sys.exit(cmd_node_stats(cfg))
@@ -2449,6 +2454,9 @@ Examples:
     n_status_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
     n_verify_p = node_sub.add_parser("verify", aliases=["check"], help="Run live E2E health check (services, Docker NAT, container DNS, external HTTPS)")
     n_verify_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
+    maintenance = node_sub.add_parser("maintenance", help="Show node package and reboot history")
+    maintenance.add_argument("target_name", nargs="?")
+    maintenance.add_argument("--json", action="store_true")
     n_stats_p = node_sub.add_parser("stats", help="Display host system telemetry (CPU, RAM, Disk, Uptime, Docker)")
     n_stats_p.add_argument("target_name", nargs="?", help="Optional node name (default: active node)")
     n_apps_p = node_sub.add_parser("apps", help="List applications running on a specific node")

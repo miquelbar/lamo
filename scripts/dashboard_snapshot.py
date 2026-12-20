@@ -133,6 +133,21 @@ def application(value):
     }
 
 
+def maintenance(value):
+    if value is None:
+        return None
+    data = record(value)
+    return {
+        **{key: number(data.get(key), MAX_TIMESTAMP) for key in ("at", "started", "checked", "last", "schedule")},
+        **{key: number(data.get(key)) for key in ("security", "queued")},
+        **{key: data.get(key) is True for key in ("failed", "missing", "degraded", "reboot")},
+        "kernel": label(data.get("kernel")),
+        "events": [{"at": number(record(event).get("at"), MAX_TIMESTAMP),
+                    **{key: label(event.get(key), 512) for key in ("action", "detail", "origin")}}
+                   for event in items(data.get("events"), 50)],
+    }
+
+
 def decode(output):
     result = record(document(output))
     host = record(result.get("host"))
@@ -142,6 +157,7 @@ def decode(output):
     apps = [application(item) for item in items(result.get("apps"), 256)]
     return {
         "at": number(result.get("at"), MAX_TIMESTAMP),
+        "maintenance": maintenance(result.get("maintenance")),
         "host": {
             **{key: number(host.get(key), 100) for key in ("cpu", "ram", "disk")},
             **{key: number(host.get(key)) for key in ("uptime", "cores")},

@@ -7,8 +7,8 @@ const clock = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-dig
 const windows = { "1h": [3600, "1 h"], "24h": [86400, "24 h"], "7d": [604800, "7 d"] };
 const metrics = ["CPU", "RAM", "Disco"];
 const dateTime = new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "short" });
-const pages = { node: 0, app: 0, infra: 0, incident: 0 };
-const pageSizes = { node: 12, app: 12, infra: 12, incident: 6 };
+const pages = { maintenance: 0, node: 0, app: 0, infra: 0, incident: 0 };
+const pageSizes = { maintenance: 8, node: 12, app: 12, infra: 12, incident: 6 };
 const colours = ["#ffbd62", "#8ebdfc", "#74dfba"];
 const statuses = {
   online: ["Conectado", "good"], healthy: ["Saludable", "good"], running: ["En ejecución", "blue"],
@@ -157,6 +157,8 @@ function incidents(apps) {
     if (["down", "warning", "unknown"].includes(node.caddy)) {
       issues.push([node.name, `Caddy · ${statuses[node.caddy][0]}`, nodeLink, node.caddy === "down" ? "bad" : "warn"]);
     }
+    const warning = maintenanceWarning(node);
+    if (warning) issues.push([node.name, warning, "#maintenance", "warn"]);
     if (node.host?.disk >= 85) issues.push([node.name, `Disco raíz al ${percent(node.host.disk)}`, nodeLink, "warn"]);
     if (node.crowdsec?.engine === "down" || node.crowdsec?.bouncer === "down") {
       issues.push([node.name, "CrowdSec o su firewall está detenido", "#crowdsec", "warn", null, node.name]);
@@ -189,7 +191,7 @@ function incidents(apps) {
     : !fleet.at ? "Comprobando la flota…"
     : countLabel(issues.length, "incidencia detectada", "incidencias detectadas");
   byId("incident-list").innerHTML = paginate("incident", issues).map(([title, detail, href, tone, key, crowdNode]) =>
-    `<a class="incident" href="${href}" ${key ? `data-incident-app="${escape(key)}"` : ""} ${crowdNode ? `data-crowd-node="${escape(crowdNode)}"` : ""}>
+    `<a class="incident" href="${href}" ${href === "#maintenance" ? `data-maintenance="${escape(title)}"` : ""} ${key ? `data-incident-app="${escape(key)}"` : ""} ${crowdNode ? `data-crowd-node="${escape(crowdNode)}"` : ""}>
       <span class="dot ${tone}" aria-hidden="true"></span><span><strong>${escape(title)}</strong><small>${escape(detail)}</small></span></a>`
   ).join("") || (fleet.at && fleet.nodes.length && !fleet.error
     ? '<p class="incident-empty"><span class="good">Sin incidencias detectadas.</span></p>'
@@ -208,6 +210,74 @@ function filteredNodes(kind) {
     .some(value => value.toLocaleLowerCase("es").includes(query)));
 }
 
+function maintenanceWarning(node) {
+  const m = node.maintenance;
+  if (!m) return "";
+  return [
+    m.failed && "Error de APT", m.degraded && "Arranque degradado",
+    m.missing && "Historial incompleto", m.reboot && (m.schedule ? `Reinicio programado · ${dateLabel(m.schedule)}` : "Reinicio pendiente"),
+    m.queued && countLabel(m.queued, "aviso en cola", "avisos en cola"),
+    node.at - m.at > 900 && "Muestra antigua",
+  ].filter(Boolean).join(" · ");
+}
+
+function maintenanceLink(node) {
+  const m = node.maintenance;
+  if (!m) return "—";
+  const warning = maintenanceWarning(node);
+  return `<a data-maintenance="${escape(node.name)}" href="#maintenance">${m.security == null ? "Seguridad sin datos" :
+    countLabel(m.security, "parche de seguridad pendiente", "parches de seguridad pendientes")}</a>
+    <span class="subline">Última actualización · ${dateLabel(m.last)}</span>
+    ${warning ? pill("warning", warning) : ""}`;
+}
+
+function fillMaintenance() {
+  const node = fleet.nodes.find(n => n.name === byId("maintenance-node").value);
+  const m = node?.maintenance;
+  const panel = byId("maintenance-detail");
+  const info = byId("maintenance-time");
+  const search = byId("maintenance-search");
+  const type = byId("maintenance-type");
+  const clear = byId("maintenance-clear");
+  clear.hidden = !(search.value || type.value);
+  search.disabled = type.disabled = !m;
+  if (!m) {
+    paginate("maintenance", []);
+    info.textContent = "Historial del sistema";
+    panel.textContent = !fleet.at ? "Esperando datos del nodo…" : !node ? "Selecciona un nodo disponible." :
+      node.error ?? "Sin muestras. Comprueba bover-upgrades-notify.timer en el nodo.";
+    return;
+  }
+  const warning = maintenanceWarning(node);
+  const query = search.value.trim().toLocaleLowerCase("es");
+  const rows = m.events.filter(e => (!type.value || type.value === e.action || (type.value === "Eliminación" && e.action === "Purga"))
+    && [e.action, e.origin, e.detail].join(" ").toLocaleLowerCase("es").includes(query));
+  info.textContent = `${rows.length} de ${m.events.length} eventos recientes · Muestra del ${dateLabel(m.at)}`;
+  const hints = [
+    m.failed && "Consulta apt-daily-upgrade.service.",
+    m.degraded && "Comprueba Caddy y las aplicaciones activas.",
+    m.missing && "Comprueba el acceso de Bover a los registros de APT y dpkg.",
+    node.at - m.at > 900 && "Comprueba bover-upgrades-notify.timer.",
+    m.queued && "Comprueba la conexión de Telegram.",
+  ].filter(Boolean);
+  panel.innerHTML = `${warning ? `<p class="maintenance-warning">${pill(m.failed || m.degraded ? "down" : "warning", warning)}
+      ${hints.join(" ")}</p>` : ""}
+    <dl class="maintenance-summary">
+      <div><dt>Último arranque</dt><dd>${dateLabel(m.started)}<small>Kernel ${escape(m.kernel ?? "—")}</small></dd></div>
+      <div><dt>Última actualización</dt><dd>${dateLabel(m.last)}<small>${m.reboot ? "Paquetes del sistema" : "Sin reinicio pendiente"}</small></dd></div>
+      <div><dt>Parches de seguridad pendientes</dt><dd>${m.security == null ? "Sin datos" : fmt(m.security)}
+        <small>${m.security == null ? "Comprueba los índices de APT" : "Consulta del " + dateLabel(m.checked)}</small></dd></div>
+    </dl>
+    ${detailTable("Historial del nodo", ["Fecha", "Operación", "Paquete o evento", "Origen"],
+      paginate("maintenance", rows).map(e => [dateLabel(e.at), escape(e.action), escape(e.detail), escape(e.origin)]),
+      m.events.length ? "No hay coincidencias. Cambia el tipo de evento o la búsqueda." : "Sin eventos registrados.")}`;
+}
+
+function resetMaintenance() {
+  pages.maintenance = 0;
+  fillMaintenance();
+}
+
 function fillNodes() {
   const load = (value, label) => !Number.isFinite(value) || value < 0 || value > 100 ? "—" :
     `<span class="load"><meter min="0" max="100" low="75" high="90" optimum="0" value="${value}" aria-label="${label}"></meter>${percent(value)}</span>`;
@@ -220,8 +290,8 @@ function fillNodes() {
     return `<tr id="${target("node", node.name)}"><th scope="row"><span class="row-title">${escape(node.name)}</span>
       <span class="subline">${escape(node.error ?? (host.cores ? countLabel(host.cores, "vCPU", "vCPU") : ""))}</span></th>
       <td>${pill(node.status)}</td><td>${load(host.cpu, "CPU")}</td><td>${load(host.ram, "RAM")}</td>
-      <td>${load(host.disk, "Disco raíz")}</td><td>${fmt(node.apps?.length)}</td><td>${caddy}</td><td>${uptime(host.uptime)}</td></tr>`;
-  }).join("") || `<tr><td class="empty" colspan="8">${fleet.at ? (fleet.nodes.length ? "Ningún nodo coincide con la búsqueda." : "No hay nodos en el inventario.") : "Esperando el inventario…"}</td></tr>`;
+      <td>${load(host.disk, "Disco raíz")}</td><td>${fmt(node.apps?.length)}</td><td>${caddy}</td><td>${uptime(host.uptime)}</td><td>${maintenanceLink(node)}</td></tr>`;
+  }).join("") || `<tr><td class="empty" colspan="9">${fleet.at ? (fleet.nodes.length ? "Ningún nodo coincide con la búsqueda." : "No hay nodos en el inventario.") : "Esperando el inventario…"}</td></tr>`;
 }
 
 function volumeState(volume) {
@@ -630,6 +700,17 @@ function render() {
   fillNodes();
   fillApps();
   fillInfra();
+  const maintenance = byId("maintenance-node");
+  const previous = maintenance.value;
+  maintenance.replaceChildren(...fleet.nodes.map(node => new Option(node.name, node.name)));
+  if (previous && !fleet.nodes.some(node => node.name === previous)) {
+    const unavailable = new Option(previous + " · No disponible", previous);
+    unavailable.disabled = true;
+    maintenance.prepend(unavailable);
+  }
+  if (previous) maintenance.value = previous;
+  maintenance.disabled = !fleet.nodes.length;
+  fillMaintenance();
   const crowdSelect = byId("crowdsec-node");
   const selectedNode = crowdSelect.value;
   crowdSelect.replaceChildren(...fleet.nodes.map(node => new Option(node.name, node.name)));
@@ -710,6 +791,15 @@ function resetApps() {
   fillApps();
 }
 byId("search").addEventListener("input", resetApps);
+byId("maintenance-clear").addEventListener("click", () => {
+  byId("maintenance-search").value = "";
+  byId("maintenance-type").value = "";
+  resetMaintenance();
+  byId("maintenance-search").focus();
+});
+byId("maintenance-node").addEventListener("change", resetMaintenance);
+byId("maintenance-search").addEventListener("input", resetMaintenance);
+byId("maintenance-type").addEventListener("change", resetMaintenance);
 byId("crowdsec-node").addEventListener("change", () => {
   fillCrowdSec();
   loadCrowdActivity();
@@ -749,7 +839,7 @@ document.addEventListener("click", event => {
   const sortButton = event.target.closest("[data-sort]");
   const appButton = event.target.closest("[data-app]");
   const chartButton = event.target.closest("[data-chart]");
-  const incident = event.target.closest(".incident");
+  const incident = event.target.closest(".incident, [data-maintenance]");
   const pager = event.target.closest("[data-pager]");
   const crowdLink = event.target.closest("[data-crowd-node]");
   const address = event.target.closest("[data-security-ip]");
@@ -774,6 +864,7 @@ document.addEventListener("click", event => {
     if (kind === "app") fillApps();
     if (kind === "node") fillNodes();
     if (kind === "infra") fillInfra();
+    if (kind === "maintenance") fillMaintenance();
     if (kind === "incident") incidents(getApps());
   } else if (windowButton) {
     activeWindow = windowButton.dataset.window;
@@ -801,6 +892,11 @@ document.addEventListener("click", event => {
     updateChart();
     byId("chart-app").focus({ preventScroll: true });
     byId("usage-title").scrollIntoView();
+  } else if (incident?.dataset.maintenance) {
+    byId("maintenance-node").value = incident.dataset.maintenance;
+    byId("maintenance-type").value = "";
+    byId("maintenance-search").value = "";
+    resetMaintenance();
   } else if (incident?.dataset.incidentApp) {
     byId("search").value = "";
     byId("node-filter").value = "";

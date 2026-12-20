@@ -91,6 +91,7 @@ mkdir -p /etc/systemd/system/apt-daily-upgrade.service.d
 cat <<'EOF' > /etc/systemd/system/apt-daily-upgrade.service.d/bover-notify.conf
 [Unit]
 OnSuccess=bover-upgrades-notify.service
+OnFailure=bover-upgrades-notify.service
 EOF
 
 # Do NOT add 'bover' to 'adm' (keeps /var/log/sudo.log restricted to root:adm)

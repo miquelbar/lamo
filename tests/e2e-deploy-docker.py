@@ -283,7 +283,7 @@ def main():
             remote("install", "-d", "-o", "bover", "-g", "bover", "/opt/apps/shared")
             remote("install", "-d", "/tmp/bootstrap/templates/gateway", "/tmp/bootstrap/templates/systemd")
             for file in ("10-setup-gateway-and-cli.sh", "bover-cli.py", "bover_build.py", "bover-helper.sh",
-                         "bover_volume.py", "bover_backup.py", "mount-boot-volume.sh"):
+                         "bover_volume.py", "bover_maintenance.py", "bover_backup.py", "mount-boot-volume.sh"):
                 write_remote(f"/tmp/bootstrap/{file}", (ROOT / "scripts" / file).read_text())
             for file in (ROOT / "templates").glob("*/*"):
                 write_remote(f"/tmp/bootstrap/templates/{file.parent.name}/{file.name}", file.read_text())

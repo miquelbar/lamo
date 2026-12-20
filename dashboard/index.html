@@ -19,6 +19,7 @@
       <a href="#main" aria-current="location"><span class="nav-icon overview" aria-hidden="true"></span>Resumen</a>
       <a href="#nodes"><span class="nav-icon nodes" aria-hidden="true"></span>Nodos</a>
       <a href="#applications"><span class="nav-icon apps" aria-hidden="true"></span>Aplicaciones</a>
+      <a href="#maintenance"><span class="nav-icon history" aria-hidden="true"></span>Mantenimiento</a>
       <a href="#crowdsec"><span class="nav-icon crowd" aria-hidden="true"></span>CrowdSec</a>
       <a href="#infrastructure"><span class="nav-icon infra" aria-hidden="true"></span>Infraestructura</a>
     </nav>
@@ -120,7 +121,7 @@
       </form>
       <div class="table-wrap">
         <table class="node-table">
-          <thead><tr><th scope="col">Nodo</th><th scope="col">Conexión</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disco raíz</th><th scope="col">Apps</th><th scope="col">Caddy</th><th scope="col">Uptime</th></tr></thead>
+          <thead><tr><th scope="col">Nodo</th><th scope="col">Conexión</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disco raíz</th><th scope="col">Apps</th><th scope="col">Caddy</th><th scope="col">Uptime</th><th scope="col">Mantenimiento</th></tr></thead>
           <tbody id="node-rows"></tbody>
         </table>
       </div>
@@ -198,6 +199,24 @@
         </table>
       </div>
       <div id="app-pager" class="pager"></div>
+    </section>
+
+    <section class="panel list-panel" id="maintenance" aria-labelledby="maintenance-title">
+      <header class="panel-head list-head">
+        <div><h2 id="maintenance-title">Mantenimiento</h2><p id="maintenance-time" role="status"></p></div>
+        <div class="filters">
+          <select id="maintenance-node" aria-label="Nodo de mantenimiento"></select>
+          <select id="maintenance-type" aria-label="Tipo de evento">
+            <option value="">Todos los eventos</option>
+            <option>Actualización</option><option>Instalación</option><option value="Eliminación">Eliminación y purga</option>
+            <option>Arranque</option><option>Fallo</option><option>Recuperación</option>
+          </select>
+          <input type="search" id="maintenance-search" aria-label="Buscar paquete o evento" placeholder="Paquete o evento">
+          <button type="button" id="maintenance-clear" hidden>Limpiar filtros</button>
+        </div>
+      </header>
+      <div class="infra-detail" id="maintenance-detail"></div>
+      <div id="maintenance-pager" class="pager"></div>
     </section>
 
     <section class="panel list-panel" id="crowdsec" aria-labelledby="crowdsec-title">

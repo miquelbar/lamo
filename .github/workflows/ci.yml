@@ -24,7 +24,7 @@ jobs:
 
       - name: Verify Python syntax compilation
         run: |
-          python3 -m py_compile lamo scripts/bover-cli.py scripts/bover_build.py scripts/bover_backup.py scripts/state.py scripts/generate_branding.py
+          python3 -m py_compile lamo scripts/bover-cli.py scripts/bover_build.py scripts/bover_backup.py scripts/bover_maintenance.py scripts/state.py scripts/generate_branding.py
 
       - name: Verify Bash scripts syntax
         run: |

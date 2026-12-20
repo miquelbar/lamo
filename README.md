@@ -93,7 +93,7 @@ To prevent giving your entire GitHub account access to the server:
 ### E. System and Kernel Hardening
 * **Sysctl:** IP spoofing protection (`rp_filter`), TCP SYN flood mitigation (`tcp_syncookies = 1`), and disabled ICMP redirect acceptance and source routing.
 * **Fail2ban:** Monitors port 2245 and bans offending IPs after 3 failed attempts for 2 hours.
-* **Autonomous Security Updates (Unattended-Upgrades):** Automatically installs security patches for Debian OS, Debian stable updates, and official **Docker CE** packages (`download.docker.com`). Configured with automatic unused kernel cleanup, automatic 04:00 UTC maintenance reboots when required by kernel/libc, and post-upgrade Telegram notifications.
+* **Autonomous Security Updates (Unattended-Upgrades):** Automatically installs security patches for Debian OS, Debian stable updates, and official **Docker CE** packages (`download.docker.com`). Configured with automatic unused kernel cleanup, automatic 04:00 node-local maintenance reboots when required by kernel/libc, and post-upgrade Telegram notifications.
 * **Docker Log Rotation:** Enforces a 10 MB limit (maximum 3 files) per container to prevent Docker logs from exhausting server storage.
 
 ### F. Dedicated Unprivileged Daemon User (`bover`)
@@ -1064,6 +1064,7 @@ python3 tests/e2e-deploy-docker.py
 ```bash
 # Multi-Server & Cattle Node Management
 ./lamo node list                 # List all cattle servers, connectivity status, and apps
+./lamo node maintenance          # Node package changes, reboots and incidents (also --json)
 ./lamo node status               # Inspect node provisioning state and checksums
 ./lamo node stats                # Display host system telemetry (CPU, RAM, Disk, Docker)
 ./lamo node setup                # Execute pending or changed provisioning steps
@@ -1147,6 +1148,16 @@ Use the [node provisioning commands](#provision-your-first-node) to install and 
 Bover polls container health before switching traffic and keeps the active slot live if the candidate fails. If a Caddy reload fails during a dashboard deployment, Bover rechecks candidate health and retries the reload once, then restores the previous route file if the retry fails. After a successful switch, the dashboard retries the public health endpoint up to three times with normal TLS verification. If DNS, TLS or HTTP is still pending, **Volver a comprobar URL** repeats that check without rebuilding. The dashboard checks the configured health path and shows the app's base URL.
 
 Dashboard operation logs are kept in memory while the local process runs. Reloading the tab recovers the execution. Bover's deployment history remains on the node. If an SSH connection drops during a write, refresh the fleet to check the active revision before repeating the operation.
+
+### Node maintenance
+
+Run `./lamo -n demo node update` to install the updated Bover worker on an existing node. In the localhost dashboard, open **Mantenimiento** or follow a node's maintenance link. Choose a node, search package names or versions, and filter by operation. The panel shows the latest 50 events and flags samples older than 15 minutes. Use `./lamo node maintenance demo` or add `--json` for the complete retained history. The CLI uses UTC and the dashboard uses browser time.
+
+Bover samples every five minutes and after success or failure of `apt-daily-upgrade.service`. The first sample imports available APT and dpkg records (current and up to two rotations), visible journal boots and the current boot without replaying old package alerts. SQLite stores confirmed changes, versions and origin when known. A user request is recorded only when APT provides attribution. The hourly pending count uses local APT candidate origins with the Debian-Security label or a suite ending in `-security`. It can lag repository changes and is unknown without Python APT or package indexes. A package update alone does not establish that it fixed a vulnerability.
+
+With Telegram configured, Bover reports changed package batches, changes in pending security counts, required reboots and confirmed schedules. After boot it checks Caddy and active containers. A scheduled time close to boot is a correlation. Each detected boot has its own ID. Bover reports failures and recovery of the daily APT unit, log access and post-boot services. Undelivered messages remain queued for retry. A lost acknowledgement can cause a repeat. The dashboard can stay closed.
+
+If the sample is stale, check `systemctl status bover-upgrades-notify.timer bover-upgrades-notify.service` on the node. For startup alerts check `systemctl status bover-boot-notify.service`. Bover needs read access to APT history and dpkg logs. The restricted unattended-upgrades log is unnecessary.
 
 ### Monitor the fleet
 

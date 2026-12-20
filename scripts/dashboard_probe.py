@@ -296,11 +296,13 @@ def snapshot(bover):
     except sqlite3.Error:
         db = None
     with closing(db) if db is not None else nullcontext():
+        module = getattr(bover, "bover_maintenance", None)
+        maintenance = module.snapshot(db) if db is not None and module else None
         apps = collect_apps(bover, containers, docker_available, db, now, mounted)
     domains = sorted({domain for app in apps for domain in app["domains"]})
     associated = {(volume["source"], volume["mapper"]) for app in apps for volume in app["volumes"]}
     host_volumes = [volume for key, volume in mounted.items() if key not in associated] if mounted is not None else None
-    return {"at": now, "host": host, "caddy": caddy, "crowdsec": crowdsec, "fail2ban": fail2ban,
+    return {"at": now, "host": host, "maintenance": maintenance, "caddy": caddy, "crowdsec": crowdsec, "fail2ban": fail2ban,
             "apps": apps, "domains": domains, "host_volumes": host_volumes}
 
 

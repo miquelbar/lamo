@@ -187,6 +187,16 @@ def demo_nodes(size=None):
         nodes.append({
             "name": name, "status": "online", "at": now, "caddy": caddy, "apps": sample,
             "domains": [app["domain"] for app in sample],
+            "maintenance": {
+                "at": now, "checked": now - 900, "security": 3 if index % 8 == 1 else 0,
+                "queued": 0, "last": now - 7200, "reboot": index % 6 == 1, "failed": index % 13 == 2,
+                "started": now - 1459100 + (index % 10) * 91031, "kernel": "6.12-demo",
+                "events": [
+                    {"at": now - 7200, "action": "Actualización", "detail": "openssl · 3.0.15 → 3.0.16", "origin": "Automático"},
+                    {"at": now - 9000, "action": "Instalación", "detail": "curl · 8.12", "origin": "Solicitado por usuario"},
+                    {"at": now - 1459100 + (index % 10) * 91031, "action": "Arranque", "detail": "6.12-demo", "origin": "Causa sin confirmar"},
+                ],
+            },
             "host": {"cpu": cpu, "ram": ram, "disk": disk, "uptime": 1459100 - (index % 10) * 91031, "cores": 4},
             "crowdsec": {"engine": "healthy", "bouncer": "healthy", "dropped": dropped,
                          "processed": dropped * 57, "origins": [
